@@ -622,7 +622,8 @@ impl Searcher {
         if let Some(index) = ply.checked_sub(1).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER) {
             self.counters[index / 64][index % 64] = m;
         }
-        let bonus = (depth * depth).min(400);
+        // Large enough that a few cutoffs move a score a long way.
+        let bonus = (32 * depth * depth).min(2400);
         // The update shrinks as the value nears its limit, so scores stay
         // bounded and recent results count most.
         let mut update = |m: Move, bonus: i32| {
