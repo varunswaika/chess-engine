@@ -239,13 +239,13 @@ function renderWelcome() {
   if (setup.side === 'both') {
     text = 'You move both sides here: two players at one board, or a position to study.';
   } else if (setup.side === 'white') {
-    text = `You have White against ${engine}, with ${clock}. Move a piece to start.`;
+    text = `You have White against ${engine}, with ${clock}. Drag a piece, or tap it and then a square, to move.`;
   } else {
     text = `You have Black against ${engine}, with ${clock}. The engine moves first.`;
   }
   $('welcome-title').textContent =
     game.startFen === START_FEN ? 'New game' : 'New game from a set-up position';
-  $('happened').textContent = `Nothing has been played yet. ${text}`;
+  $('happened').textContent = text;
   const recent = listGames()
     .filter((record) => record.id !== state.gameId)
     .slice(0, 3);
@@ -360,8 +360,7 @@ export function renderAnalysis() {
   let words = '';
   if (!on) {
     if (!state.editor && analysisKind() === 'playAnalysis') {
-      words =
-        "Hidden while you play, so that it cannot give moves away. Switch it on to see the engine's score and a bar above the board.";
+      words = 'Hidden while you play, so it cannot give moves away.';
     } else if (!state.editor) words = 'Switched off.';
   } else if (ended.over) {
     words = 'The game is over, so this is the result: 1-0 means White won, 0-1 Black, ½-½ a draw.';

@@ -22,17 +22,17 @@
   /* A mistake and a blunder share the colour; their signs, ? and ??, tell them apart. */
   --mistake: var(--site-mean-against);
   --blunder: var(--site-mean-against);
-  /* Square highlights: the dark scheme's versions of the same four, in both schemes, because
-     the board is the same in both and the light scheme's are too dark to read on a dark square. */
-  --last: #cfa75b; /* measured */
-  --picked: #86b58f; /* proved */
-  --premove: #8fbbe6; /* open */
-  --check: #df8b80; /* against */
+  /* Square highlights: pastel versions of the same four, because the meaning colours are too
+     dark to read on a dark square. */
+  --last: var(--px-sunflower-mid); /* measured */
+  --picked: var(--px-meadow); /* proved */
+  --premove: var(--px-blue-mid); /* open */
+  --check: var(--px-blush-mid); /* against */
 
   /* White's and Black's share of the bar, the same in both schemes: the page and ink of the
      light scheme. */
-  --bar-dark: #3b2a1a;
-  --bar-light: #fffdf2;
+  --bar-dark: var(--px-frame-ink);
+  --bar-light: var(--px-plate);
 
   /* Type: the site's sizes, 17, 20, 22, 28 and the title. */
   --text-xs: var(--site-step--1);
@@ -73,10 +73,10 @@
   display: none !important;
 }
 
+/* The page is as tall as its content, so a frame around it can fit it. */
 html,
 body {
   margin: 0;
-  height: 100%;
 }
 
 /* The room runs to the edges of the window, never past them. */
@@ -102,6 +102,12 @@ body {
   font: var(--text-m) / var(--site-leading-body) var(--site-font-body);
   font-variant-numeric: lining-nums;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* In a frame (the shell marks it) the frame's height follows the page, so the board sizes by
+   the width alone; sizing it by the height too would grow it each time the frame grows. */
+[data-framed] body {
+  --fit: max(256px, min((100vw - 32px) * 0.84, 640px));
 }
 
 ::selection {
@@ -232,6 +238,72 @@ button[aria-pressed='true'] {
   border-color: var(--ink);
   outline: var(--site-rule-heavy) solid var(--ink);
   outline-offset: calc(-1 * var(--site-rule-heavy) - 1px);
+}
+
+/* Keys: the site's pixel buttons, the same as the shell's .px-key and the kit's .pk-btn, given
+   here at a higher weight so the plain button rules above do not reach them. Sunflower for the
+   main action, the plate for the rest. */
+button.px-key {
+  --k: var(--px-plate);
+  --k-line: var(--site-color-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control);
+  margin: var(--px-u) var(--px-u) calc(3 * var(--px-u));
+  padding: var(--site-space-1) var(--site-space-3);
+  border: 0;
+  border-radius: 0;
+  background: var(--k);
+  color: var(--site-color-fg);
+  font-family: var(--site-font-pixel);
+  font-size: var(--site-step--1);
+  line-height: 1.2;
+  text-decoration: none;
+  outline-offset: var(--site-focus-offset);
+  box-shadow:
+    0 calc(-1 * var(--px-u)) 0 0 var(--k-line),
+    0 var(--px-u) 0 0 var(--k-line),
+    calc(-1 * var(--px-u)) 0 0 0 var(--k-line),
+    var(--px-u) 0 0 0 var(--k-line),
+    0 calc(2 * var(--px-u)) 0 0 var(--k-line);
+}
+
+button.px-key.primary {
+  --k: var(--px-sunflower);
+}
+
+button.px-key:hover:not(:disabled) {
+  --k: var(--px-butter);
+  text-decoration: none;
+}
+
+button.px-key[aria-pressed='true'] {
+  --k: var(--px-blue);
+  outline: none;
+}
+
+button.px-key.armed {
+  --k: var(--px-blush);
+}
+
+button.px-key:active:not(:disabled) {
+  translate: 0 var(--px-u);
+  box-shadow:
+    0 calc(-1 * var(--px-u)) 0 0 var(--k-line),
+    0 var(--px-u) 0 0 var(--k-line),
+    calc(-1 * var(--px-u)) 0 0 0 var(--k-line),
+    var(--px-u) 0 0 0 var(--k-line);
+}
+
+button.px-key:disabled {
+  --k: var(--px-ground-2);
+  --k-line: var(--site-color-muted);
+  color: var(--site-color-muted);
+}
+
+button.px-key:focus-visible {
+  outline: var(--site-focus-width) solid var(--focus);
 }
 
 :focus-visible {
@@ -802,14 +874,14 @@ label.check {
 
 /* Rings, drawn inside the square: one light, one dark, so one shows on any square. */
 .square.over {
-  outline: var(--px) solid #fffdf2;
+  outline: var(--px) solid var(--px-plate);
   outline-offset: calc(-1 * var(--px));
 }
 
 .square.cursor {
-  outline: var(--px) solid #fffdf2;
+  outline: var(--px) solid var(--px-plate);
   outline-offset: calc(-1 * var(--px));
-  box-shadow: inset 0 0 0 calc(2 * var(--px)) #3b2a1a;
+  box-shadow: inset 0 0 0 calc(2 * var(--px)) var(--px-frame-ink);
 }
 
 .square.target::after,
@@ -821,7 +893,7 @@ label.check {
 /* A dot of 4 by 4 art pixels with its corners off, and a ring with its corners off. */
 .square.target::after {
   inset: calc(var(--px) * 6);
-  background: rgb(36 24 12 / 0.3);
+  background: color-mix(in srgb, var(--site-color-fg) 30%, transparent);
   clip-path: polygon(
     25% 0,
     75% 0,
@@ -840,7 +912,7 @@ label.check {
 
 .square.ring::after {
   inset: 0;
-  border: var(--px) solid rgb(36 24 12 / 0.3);
+  border: var(--px) solid color-mix(in srgb, var(--site-color-fg) 30%, transparent);
   clip-path: polygon(
     6.25% 0,
     93.75% 0,
@@ -860,11 +932,11 @@ label.check {
 @media (hover: hover) {
   .square.target:hover::after {
     inset: calc(var(--px) * 5);
-    background: rgb(36 24 12 / 0.42);
+    background: color-mix(in srgb, var(--site-color-fg) 42%, transparent);
   }
 
   .square.ring:hover::after {
-    border-color: rgb(36 24 12 / 0.46);
+    border-color: color-mix(in srgb, var(--site-color-fg) 46%, transparent);
   }
 }
 
@@ -874,11 +946,11 @@ label.check {
    side, the file letters in the bottom. */
 .coordinate {
   position: absolute;
-  color: #fff6df;
+  color: var(--px-ground-2);
   font-size: var(--text-s);
   line-height: 1;
   font-variant-numeric: lining-nums;
-  text-shadow: 0 var(--px) 0 #3b2a1a;
+  text-shadow: 0 var(--px) 0 var(--px-frame-ink);
   pointer-events: none;
 }
 
@@ -925,7 +997,9 @@ label.check {
   z-index: 3;
   margin-top: calc(-2 * var(--px));
   cursor: grabbing;
-  filter: drop-shadow(var(--px) calc(3 * var(--px)) 0 rgb(36 24 12 / 0.3));
+  filter: drop-shadow(
+    var(--px) calc(3 * var(--px)) 0 color-mix(in srgb, var(--site-color-fg) 30%, transparent)
+  );
 }
 
 /* A taken piece leaves in two drawn frames of dither, half its pixels, then a quarter. */
@@ -1013,7 +1087,7 @@ line.mark {
 
 .promotion {
   z-index: 5;
-  background: rgb(36 24 12 / 0.4);
+  background: color-mix(in srgb, var(--site-color-fg) 40%, transparent);
 }
 
 .promotion .choices {
@@ -1022,8 +1096,8 @@ line.mark {
   flex-direction: column;
   width: 12.5%;
   overflow: hidden;
-  border: var(--px) solid #3b2a1a;
-  background: #fff6df;
+  border: var(--px) solid var(--px-frame-ink);
+  background: var(--px-ground-2);
 }
 
 .promotion button {
@@ -1040,7 +1114,7 @@ line.mark {
 
 .promotion button:hover:not(:disabled),
 .promotion button:focus-visible {
-  outline: var(--site-rule-heavy) solid #3b2a1a;
+  outline: var(--site-rule-heavy) solid var(--px-frame-ink);
   outline-offset: calc(-1 * var(--site-rule-heavy));
 }
 
@@ -1265,6 +1339,7 @@ strong.mark-sign {
 }
 
 .more summary {
+  font-family: var(--site-font-pixel);
   cursor: pointer;
 }
 
@@ -1348,7 +1423,7 @@ strong.mark-sign {
 
 .graph line {
   vector-effect: non-scaling-stroke;
-  stroke: #8a8780;
+  stroke: var(--site-color-muted);
   stroke-width: 1;
 }
 

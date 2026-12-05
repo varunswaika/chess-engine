@@ -42,11 +42,7 @@
     <main class="layout">
       <header class="intro">
         <h1>Chess</h1>
-        <p class="lede">
-          Play chess against an engine, a program that chooses its own moves, running in this page.
-          In a new game you have the white pieces, at the bottom of the board: make the first move
-          by dragging a piece, or by tapping it and then the square it should go to.
-        </p>
+        <p class="lede">Play chess against an engine that runs in this page.</p>
       </header>
 
       <section class="table" aria-label="Board">
@@ -71,26 +67,31 @@
           <p id="opening" class="opening"></p>
           <p id="note" class="note" role="status" aria-live="polite"></p>
           <p class="key">
-            Yellow-tinted squares show the last move, green the piece you picked up, and grey dots
-            where it can go. The letters under the board and the numbers beside it name each square,
-            as in e4; moves are written that way.
+            Yellow marks the last move, green the piece you picked up, and dots the squares it can
+            reach.
           </p>
         </div>
 
         <div class="actions">
-          <button id="takeback" type="button">Take back</button>
-          <button id="hint" type="button">Suggest a move</button>
-          <button id="draw" type="button">Offer a draw</button>
-          <button id="resign" type="button">Resign</button>
-          <button id="review-run" type="button" class="primary">Review game</button>
-          <button id="rematch" type="button">Rematch</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="takeback" type="button">
+            Take back
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="hint" type="button">
+            Suggest a move
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="draw" type="button">
+            Offer a draw
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="resign" type="button">Resign</button>
+          <button id="review-run" type="button" class="primary px-key pk-btn">Review game</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="rematch" type="button">Rematch</button>
         </div>
 
         <div class="nav" role="group" aria-label="Move through the game">
-          <button id="first" type="button">Start</button>
-          <button id="prev" type="button">Back</button>
-          <button id="next" type="button">Forward</button>
-          <button id="last" type="button">Latest</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="first" type="button">Start</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="prev" type="button">Back</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="next" type="button">Forward</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="last" type="button">Latest</button>
         </div>
 
         <section class="analysis" aria-labelledby="analysis-title">
@@ -110,7 +111,9 @@
 
         <div id="welcome" class="welcome">
           <h2 id="welcome-title">New game</h2>
-          <button id="welcome-new" type="button">Change side, level or clock</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="welcome-new" type="button">
+            Change side, level or clock
+          </button>
           <h3 id="recent-title" hidden>Recent games</h3>
           <ul id="recent" class="games" hidden></ul>
         </div>
@@ -152,18 +155,47 @@
         </section>
 
         <details class="more">
-          <summary>
-            More: a new game, saved games, the position as text, the board editor and board settings
-          </summary>
+          <summary>More: saved games, FEN and PGN, board editor, settings</summary>
           <div class="more-buttons">
-            <button id="open-new" type="button">New game</button>
-            <button id="open-games" type="button">Saved games</button>
-            <button id="open-position" type="button">Position as text (FEN and PGN)</button>
-            <button id="open-editor" type="button" aria-pressed="false">Board editor</button>
-            <button id="open-settings" type="button">Board settings</button>
-            <button id="flip" type="button">Flip the board</button>
-            <button id="mark" type="button" aria-pressed="false">Draw arrows: off</button>
-            <button id="sound" type="button" aria-pressed="false">Sound: off</button>
+            <button class="px-key pk-btn pk-btn-secondary" id="open-new" type="button">
+              New game
+            </button>
+            <button class="px-key pk-btn pk-btn-secondary" id="open-games" type="button">
+              Saved games
+            </button>
+            <button class="px-key pk-btn pk-btn-secondary" id="open-position" type="button">
+              Position as text (FEN and PGN)
+            </button>
+            <button
+              class="px-key pk-btn pk-btn-secondary"
+              id="open-editor"
+              type="button"
+              aria-pressed="false"
+            >
+              Board editor
+            </button>
+            <button class="px-key pk-btn pk-btn-secondary" id="open-settings" type="button">
+              Board settings
+            </button>
+            <button class="px-key pk-btn pk-btn-secondary" id="flip" type="button">
+              Flip the board
+            </button>
+            <button
+              class="px-key pk-btn pk-btn-secondary"
+              id="mark"
+              type="button"
+              aria-pressed="false"
+            >
+              Draw arrows: off
+            </button>
+            <button
+              class="px-key pk-btn pk-btn-secondary"
+              id="sound"
+              type="button"
+              aria-pressed="false"
+            >
+              Sound: off
+            </button>
           </div>
           <p class="help">
             To draw arrows, right-click and drag; on a touch screen press and hold an empty square,
@@ -200,8 +232,12 @@
           <p id="ep-help" class="help"></p>
         </fieldset>
         <div class="row">
-          <button id="editor-start" type="button">Start position</button>
-          <button id="editor-clear" type="button">Clear board</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="editor-start" type="button">
+            Start position
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="editor-clear" type="button">
+            Clear board
+          </button>
         </div>
         <label class="field">
           FEN
@@ -210,9 +246,15 @@
         <p id="editor-error" class="error" role="alert"></p>
         <p id="editor-note" class="help" role="status"></p>
         <div class="row end">
-          <button id="editor-cancel" type="button">Cancel</button>
-          <button id="editor-analyse" type="button">Analyse</button>
-          <button id="editor-play" type="button" class="primary">Play from here</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="editor-cancel" type="button">
+            Cancel
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="editor-analyse" type="button">
+            Analyse
+          </button>
+          <button id="editor-play" type="button" class="primary px-key pk-btn">
+            Play from here
+          </button>
         </div>
       </aside>
     </main>
@@ -243,8 +285,15 @@
           <input id="use-position" type="checkbox" checked /> Start from the position set up
         </label>
         <div class="row end">
-          <button value="cancel" type="submit" formnovalidate>Cancel</button>
-          <button value="start" type="submit" class="primary">Start game</button>
+          <button
+            class="px-key pk-btn pk-btn-secondary"
+            value="cancel"
+            type="submit"
+            formnovalidate
+          >
+            Cancel
+          </button>
+          <button value="start" type="submit" class="primary px-key pk-btn">Start game</button>
         </div>
       </form>
     </dialog>
@@ -254,7 +303,9 @@
         <h2 id="games-title">Games</h2>
         <ul id="games-list" class="games"></ul>
         <p id="games-empty" class="help">Games you play are kept here, in this browser.</p>
-        <div class="row end"><button type="submit">Close</button></div>
+        <div class="row end">
+          <button class="px-key pk-btn pk-btn-secondary" type="submit">Close</button>
+        </div>
       </form>
     </dialog>
 
@@ -266,19 +317,29 @@
           <input id="fen" type="text" spellcheck="false" autocomplete="off" />
         </label>
         <div class="row">
-          <button id="fen-copy" type="button">Copy FEN</button>
-          <button id="fen-load" type="button">Play from this FEN</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="fen-copy" type="button">
+            Copy FEN
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="fen-load" type="button">
+            Play from this FEN
+          </button>
         </div>
         <label class="field">
           PGN
           <textarea id="pgn" rows="9" spellcheck="false"></textarea>
         </label>
         <div class="row">
-          <button id="pgn-copy" type="button">Copy PGN</button>
-          <button id="pgn-load" type="button">Open this PGN</button>
+          <button class="px-key pk-btn pk-btn-secondary" id="pgn-copy" type="button">
+            Copy PGN
+          </button>
+          <button class="px-key pk-btn pk-btn-secondary" id="pgn-load" type="button">
+            Open this PGN
+          </button>
         </div>
         <p id="position-error" class="error" role="alert"></p>
-        <div class="row end"><button type="submit">Close</button></div>
+        <div class="row end">
+          <button class="px-key pk-btn pk-btn-secondary" type="submit">Close</button>
+        </div>
       </form>
     </dialog>
 
@@ -319,7 +380,9 @@
           Type is Newsreader,
           <a href="https://openfontlicense.org" rel="noopener">SIL Open Font License</a>.
         </p>
-        <div class="row end"><button type="submit">Close</button></div>
+        <div class="row end">
+          <button class="px-key pk-btn pk-btn-secondary" type="submit">Close</button>
+        </div>
       </form>
     </dialog>
 
