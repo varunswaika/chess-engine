@@ -22,6 +22,11 @@ const TT_MOVE_SCORE: i32 = 1 << 30;
 const CAPTURE_SCORE: i32 = 1 << 28;
 const KILLER_SCORE: i32 = 1 << 26;
 const HISTORY_MAX: i32 = 1 << 14;
+/// Correction history: entries per side, and the fixed-point scale and
+/// limit of each entry (a correction of at most 64 centipawns).
+const CORRECTION_SIZE: usize = 1 << 14;
+const CORRECTION_GRAIN: i32 = 256;
+const CORRECTION_MAX: i32 = 64 * CORRECTION_GRAIN;
 
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
@@ -57,6 +62,9 @@ pub struct Searcher {
     pub stop: Arc<AtomicBool>,
     tt: Table,
     history: Vec<i32>,
+    /// How far the search's results have recently been from the static
+    /// evaluation, by side to move and pawn structure.
+    correction: Vec<i32>,
     killers: [[Move; 2]; MAX_PLY],
     /// The reply that last refuted each (piece, target square) move.
     counters: [[Move; 64]; 12],
@@ -89,6 +97,7 @@ impl Searcher {
             stop: Arc::new(AtomicBool::new(false)),
             tt: Table::new(hash_megabytes),
             history: vec![0; 2 * 64 * 64],
+            correction: vec![0; 2 * CORRECTION_SIZE],
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
@@ -114,6 +123,7 @@ impl Searcher {
     pub fn clear(&mut self) {
         self.tt.clear();
         self.history.fill(0);
+        self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
     }
 
@@ -214,6 +224,22 @@ impl Searcher {
         }
     }
 
+    /// The correction history slot of a position: its side to move and a
+    /// hash of where each side's pawns stand.
+    #[inline]
+    fn correction_index(&self, pos: &Position) -> usize {
+        let white = pos.pieces[PAWN] & pos.colours[WHITE];
+        let black = pos.pieces[PAWN] & pos.colours[BLACK];
+        let key = white.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ black.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        pos.side * CORRECTION_SIZE + (key >> (64 - CORRECTION_SIZE.ilog2())) as usize
+    }
+
+    /// The static evaluation moved by what the correction history has learnt.
+    #[inline]
+    fn corrected(&self, eval: i32, index: usize) -> i32 {
+        (eval + self.correction[index] / CORRECTION_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
     #[inline]
     fn history_index(side: usize, m: Move) -> usize {
         (side * 64 + m.from()) * 64 + m.to()
@@ -293,11 +319,13 @@ impl Searcher {
             }
         }
 
-        let static_eval = match entry {
+        let raw_eval = match entry {
             _ if in_check => -MATE,
             Some(entry) => entry.eval as i32,
             None => evaluate(pos),
         };
+        let correction_index = self.correction_index(pos);
+        let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_index) };
         self.evals[ply] = static_eval;
         // Is the position getting better for the side to move? If not,
         // late moves deserve less attention.
@@ -475,8 +503,24 @@ impl Searcher {
         // A move that failed low was not shown to be good; do not let it
         // displace a move the table already trusts.
         let table_move = if bound == UPPER { Move::NONE } else { best_move };
-        let eval = if in_check { 0 } else { self.evals[ply] };
+        let eval = if in_check { 0 } else { raw_eval };
         self.tt.store(pos.hash, table_move, stored, eval, depth, bound);
+
+        // Learn how far the evaluation was from the result, when the result
+        // is about the position itself (not a capture) and its bound says
+        // which way the error lies.
+        let corrected = self.evals[ply];
+        if !in_check
+            && (best_move == Move::NONE || best_move.is_quiet())
+            && best.abs() < MATE_BOUND
+            && !(bound == LOWER && best <= corrected)
+            && !(bound == UPPER && best >= corrected)
+        {
+            let target = ((best - raw_eval) * CORRECTION_GRAIN).clamp(-CORRECTION_MAX, CORRECTION_MAX);
+            let weight = (depth + 1).min(16);
+            let c = &mut self.correction[correction_index];
+            *c = (*c * (256 - weight) + target * weight) / 256;
+        }
         best
     }
 
@@ -498,7 +542,7 @@ impl Searcher {
         let in_check = pos.in_check();
         let mut best = -MATE + ply as i32;
         if !in_check {
-            best = evaluate(pos);
+            best = self.corrected(evaluate(pos), self.correction_index(pos));
             if best >= beta {
                 return best;
             }
