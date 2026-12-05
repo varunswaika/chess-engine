@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Downloads the tools the strength tests use into $CHESS_TOOLS and checks them:
+# fastchess 1.8.3-alpha, Stockfish 19 and two books from official-stockfish/books.
+set -eu
+tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
+mkdir -p "$tools"; work=$(mktemp -d); cd "$work"
+get() { curl -fsSL -o "$1" "$2"; }
+get fc.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar
+get sf.tgz https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz
+get 8m.zip https://github.com/official-stockfish/books/raw/master/8moves_v3.pgn.zip
+get uho.zip https://github.com/official-stockfish/books/raw/master/UHO_Lichess_4852_v1.epd.zip
+sha256sum -c <<'SUMS'
+7ab4879eda78de88f210d87c04c65f9ea274d20e18d4f1745c6a3ddd8ef35d7e  fc.tar
+9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f  sf.tgz
+SUMS
+tar xf fc.tar; tar xzf sf.tgz; unzip -q 8m.zip; unzip -q uho.zip
+cp fastchess-linux-x86-64/fastchess "$tools/fastchess"
+cp stockfish/stockfish-linux-x86-64-universal "$tools/stockfish"
+cp 8moves_v3.pgn UHO_Lichess_4852_v1.epd "$tools/"
+cd "$tools" && sha256sum -c <<'SUMS'
+5835239f88cc2c7511b177c32392a69f3ede21819cf0616f80a7f907cd21d17e  8moves_v3.pgn
+7a7f6470615a69c6cf23d565417701d38732876f480af90d67b42abade35644a  UHO_Lichess_4852_v1.epd
+SUMS
+rm -rf "$work"

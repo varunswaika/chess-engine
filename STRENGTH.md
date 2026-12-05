@@ -395,3 +395,47 @@ Row 2 is kept because the SPRT is the rule. The machine carried other work durin
 matches (other jobs, and builds of this engine during two of them), which affects both
 engines. The baseline agrees with the second round's 2795. Every caveat in "Absolute
 strength" above still applies.
+
+## Fourth round (5 December 2026)
+
+From this round the games are played by [fastchess](https://github.com/Disservin/fastchess)
+with standard opening books, not by `match.rs`. The scripts are in `scripts/strength/`;
+`fetch-tools.sh` downloads and checks the tools (fastchess 1.8.3-alpha, Stockfish 19,
+`8moves_v3.pgn` and `UHO_Lichess_4852_v1.epd` from official-stockfish/books). Every run is
+at `nice -n 19`, at most 12 games at a time, and `memguard.sh` pauses the whole run while
+less than 6 GB of memory is available (it did not pause in any run below).
+
+**Rating** (`gauntlet.sh`, then `rate.py`): the engine against Stockfish 19 with
+`UCI_LimitStrength` at `UCI_Elo` 2700, 2800 and 2900; 10 s + 0.1 s a game, one thread and
+64 MB hash each, 150 openings from `8moves_v3.pgn` per level, each played with both colours
+(fixed order, `-srand 20261205`). Resign when both engines see 10 pawns or more for three
+moves; draw after move 40 when both see within 0.1 pawns for eight. `rate.py` scores the
+games in opening pairs (pentanomial), turns each level's score into an implied rating
+(level + Elo difference) and combines the levels weighted by precision. The ± is the 95%
+interval from game luck only.
+
+**SPRT** (`sprt.sh`): each change against the build before it, logistic Elo bounds [0, 5],
+α = β = 0.05, pentanomial, 5 s + 0.05 s a game, 16 MB hash, openings from
+`UHO_Lichess_4852_v1.epd` with colours swapped, the same adjudication, at most 7,000
+pairs. Only a change that accepts H1 is kept.
+
+### Starting point
+
+The engine as of `dec45fb` (search and evaluation as the third round left them).
+
+| `UCI_Elo` | Games | Result (this engine) | Score | Elo difference, 95% | Implied rating |
+| --------: | ----: | -------------------- | ----: | ------------------- | -------------: |
+|      2700 |   300 | +172 =44 −84         | 64.7% | +105 ± 39           |           2805 |
+|      2800 |   300 | +124 =68 −108        | 52.7% | +19 ± 34            |           2819 |
+|      2900 |   300 | +87 =101 −112        | 45.8% | −29 ± 32            |           2871 |
+
+**About 2836 ± 20** on Stockfish's `UCI_Elo` scale at 10 s + 0.1 s, from 900 games.
+Stockfish lost 13 games on time (counted as wins for this engine); leaving out the 13 pairs
+with a loss on time gives 2833 ± 20. The machine carried other work (load average about
+20 on 20 cores).
+
+This is not a gain over the third round's 2790: the runner, the openings (a book instead
+of random moves) and the load all changed, and the method moved the figure, not the
+engine. The three levels also disagree (2805, 2819, 2871): the limited Stockfish's scale is
+compressed here, so a level nearer the engine reads it higher. All the caveats in
+"Absolute strength" above still apply.
