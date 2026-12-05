@@ -27,6 +27,10 @@
     <link rel="stylesheet" href="shell/shell.css" />
     <script type="module" src="shell/shell.js"></script>
     <link rel="stylesheet" href="style.css" />
+    <script>
+      // Framed on another page (a project page), the page names it: hide this title.
+      if (window.self !== window.top) document.documentElement.dataset.embedded = '';
+    </script>
     <script type="module" src="room.js"></script>
     <script>
       // The chosen board colours, before the first paint, so nothing flashes.

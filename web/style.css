@@ -627,6 +627,11 @@ label.check {
   letter-spacing: var(--site-tracking-title);
 }
 
+/* Framed on another page, that page names the tool. */
+[data-embedded] .intro h1 {
+  display: none;
+}
+
 .lede {
   max-width: var(--site-measure);
   color: var(--ink);
