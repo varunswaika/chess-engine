@@ -410,8 +410,11 @@ batch, and the scripts pair games by file and round.
 
 **Rating** (`gauntlet.sh`, then `rate.py`): the engine against Stockfish 19 with
 `UCI_LimitStrength` at `UCI_Elo` 2700, 2800 and 2900; 10 s + 0.1 s a game, one thread and
-64 MB hash each, 150 openings from `8moves_v3.pgn` per level, each played with both colours
-(fixed order, `-srand 20261205`). Resign when both engines see 10 pawns or more for three
+64 MB hash each, 150 openings from `8moves_v3.pgn` per level, each played with both colours.
+The starting point below took its openings with `-srand 20261205`. The final rating plays
+5 openings per level a batch, batch _i_ with `-srand 20261205 + i`, 8 games at a time;
+when two builds are rated, each batch plays one build and then the other on the same
+openings, so they meet the same load and never play each other. Resign when both engines see 10 pawns or more for three
 moves; draw after move 40 when both see within 0.1 pawns for eight. `rate.py` scores the
 games in opening pairs (pentanomial), turns each level's score into an implied rating
 (level + Elo difference) and combines the levels weighted by precision. The ± is the 95%
@@ -421,9 +424,11 @@ interval from game luck only.
 α = β = 0.05, pentanomial, 5 s + 0.05 s a game, 16 MB hash, openings from
 the UHO sample with colours swapped, the same adjudication. `sprtstat.py` computes the
 log-likelihood ratio from the pentanomial counts after each batch of 4 × concurrency pairs
-and stops at ±2.94. A run that reaches its cap undecided (1,000 pairs from the fifth change
-on, because the machine gave about 1,200 games an hour) is not kept. Only a change that
-accepts H1 is kept.
+and stops at ±2.94. The machine gave 1,200 to 1,500 games an hour, so runs are capped at
+2,000 pairs (first set at 1,000, and raised to 2,000 for every run when the third run
+reached 1,000 undecided; continuing a run with the same bounds does not make a false pass
+more likely). A run that reaches the cap undecided is not kept. Only a change that accepts
+H1 is kept.
 
 ### Starting point
 
@@ -445,3 +450,70 @@ of random moves) and the load all changed, and the method moved the figure, not 
 engine. The three levels also disagree (2805, 2819, 2871): the limited Stockfish's scale is
 compressed here, so a level nearer the engine reads it higher. All the caveats in
 "Absolute strength" above still apply.
+
+### Each change, in the order tested
+
+Each against the build before it, as in "SPRT" above. Elo is the logistic Elo difference
+with its 95% interval, from game pairs.
+
+| #   | Change                                                                                                                                                     | Games | Pairs (0, ½, 1, 1½, 2)  | Elo, 95%     |   LLR | Verdict                            |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ----: | ----------------------- | ------------ | ----: | ---------------------------------- |
+| 1   | Correction history: the static evaluation moved by the recent error of search against evaluation, by side to move and pawn structure (16,384 slots a side) | 1,564 | 25, 170, 320, 211, 56   | +22.9 ± 11.5 | +2.96 | **kept** (`b250ba2`)               |
+| 2   | Improving flag: when the side to move was in check two plies back, compare with four plies back                                                            |   848 | 16, 106, 165, 121, 16   | +6.1 ± 15.1  | +0.31 | stopped early, undecided; not kept |
+| 3   | Texel tuning of every weight, piece-square tables included, on 3,992,507 positions from self-play at 5,000 nodes (held-out error 0.08722 to 0.08650)       | 4,032 | 137, 443, 755, 520, 161 | +10.8 ± 7.8  | +2.59 | undecided at the cap; not kept     |
+| 4   | History bonus 32 × depth² up to 2,400, was depth² up to 400, so a few cutoffs move a quiet move's score a long way                                         | 1,920 | 28, 224, 383, 268, 57   | +18.5 ± 10.2 | +2.97 | **kept** (`bf8a354`)               |
+| 5   | Cut-node reductions: a zero-window node expected to fail high reduces late quiet moves one ply more; its children alternate                                | 4,032 | 84, 450, 847, 538, 97   | +9.8 ± 7.0   | +2.89 | undecided at the cap; not kept     |
+| 6   | Rows 3 and 5 together, as a fresh test against `bf8a354`                                                                                                   | 3,584 | 122, 387, 668, 460, 155 | +13.5 ± 8.4  | +3.00 | **kept** (`8a44f96`)               |
+| 7   | Continuation history: quiet moves ordered also by their record after the move one ply back and two plies back (two tables of 768 × 768)                    | 3,584 | 75, 393, 755, 476, 93   | +11.5 ± 7.4  | +3.14 | **kept** (`0e02ca7`)               |
+
+Notes on single rows:
+
+- Row 1 ran under the first method, which paused the whole run with `memguard.sh` while
+  memory was short; the pauses cost 86 games on time (47 by the old build, 39 by the new).
+  They fall on both sides about equally and the result stands, but from row 2 on games are
+  played in batches and never paused. Row 1 also drew its openings from the whole UHO book
+  and was stopped by fastchess's own SPRT; later rows use the fixed sample and
+  `sprtstat.py`.
+- Row 2 was stopped to keep to one heavy job at a time on the shared machine, not at a cap.
+- Row 3 is most likely a real gain of about 10 Elo (its interval is 3 to 19), but it did not
+  reach H1 within the cap, so by the rule it is not kept. The tables it learnt are noisy
+  (pawns on the seventh rank range from −53 to +142 in the middlegame), which points to too
+  little data for 768 numbers. Tuning again on more positions, as a new test, is the next
+  step for it.
+- Row 5, like row 3, is most likely a small real gain (interval 3 to 17) that did not reach
+  H1 within the cap.
+- Row 6 is a new test with new games, so its error rates hold; it was chosen because rows 3
+  and 5 had both leant positive. The machine was heavily loaded (load average up to 45) and
+  71 games were lost on time (33 by the new build, 38 by the old); without those pairs the
+  result is +14.4 ± 8.4.
+- Row 7 lost 14 games on time (9 by the new build, 5 by the old).
+
+### Result
+
+The starting build `dec45fb` and the final build `0e02ca7` rated in one run, as in
+"Rating" above, 900 games each. No game was lost on time; the load average was 20 to 45.
+
+| `UCI_Elo` | `dec45fb` result | Implied rating | `0e02ca7` result | Implied rating |
+| --------: | ---------------- | -------------: | ---------------- | -------------: |
+|      2700 | +200 =30 −70     |           2861 | +218 =36 −46     |           2927 |
+|      2800 | +140 =71 −89     |           2860 | +136 =81 −83     |           2862 |
+|      2900 | +85 =95 −120     |           2859 | +100 =93 −107    |           2892 |
+|    Rating | **2860 ± 21**    |                | **2888 ± 20**    |                |
+
+**About 2888 ± 20**, from 2860 ± 21 for the starting build in the same run. Compared
+opening by opening (450 pairs of openings), the gain is +29 ± 26 Elo. The starting point's
+2836 above came from an earlier run under other conditions; 2860 is the figure to compare
+with.
+
+The kept changes add up to about +66 Elo in self-play (rows 1, 4, 6 and 7), but about +29
+against Stockfish. Gains between two builds of one engine are larger in self-play, and the
+limited Stockfish's scale is compressed: the gain shows at 2700 and 2900, not at 2800.
+
+### Next
+
+- Razoring: a patch is written, not yet tested.
+- Retune the weights on many more positions (row 3's tables are noisy).
+- The network evaluation needs about 100 million positions; 4.4 million are made so far,
+  and the earlier try on 1.37 million lost 191 Elo.
+- The improving flag again, run to a decision (row 2).
+- Buckets in the transposition table.

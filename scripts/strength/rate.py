@@ -29,6 +29,7 @@ for f, block in blocks:
     if "Result" not in t or t["Result"] == "*": continue
     white, black, res = t["White"], t["Black"], t["Result"]
     if name not in (white, black): continue
+    if not (black if white == name else white).startswith("sf"): continue
     me_white = white == name
     opp = black if me_white else white
     s = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}[res]

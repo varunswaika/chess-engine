@@ -8,7 +8,7 @@
 # 4 x CONCURRENCY pairs (CONCURRENCY defaults to 12); before each batch the
 # run waits while less than 6 GB of memory is available, so no game is ever
 # paused mid-play. Stops at a bound or after MAX_PAIRS pairs (default 7,000;
-# reaching it means not kept).
+# reaching it means not kept). START=N resumes a run at batch N.
 set -u
 tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
 here=$(dirname "$(readlink -f "$0")")
@@ -18,7 +18,7 @@ conc=${CONCURRENCY:-12}; seed=${SEED:-$RANDOM}; batch=$((4 * conc)); max=${MAX_P
 mkdir -p "$out"
 min_kb=$(( ${MIN_GB:-6} * 1024 * 1024 ))
 avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
-for ((i = 0; i * batch < max; i++)); do
+for ((i = ${START:-0}; i * batch < max; i++)); do
   while [ "$(avail)" -lt "$min_kb" ]; do sleep 60; done
   nice -n 19 "$tools/fastchess" \
     -engine cmd="$new" name=new -engine cmd="$base" name=base \
