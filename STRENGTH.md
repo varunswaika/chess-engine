@@ -470,8 +470,9 @@ Notes on single rows:
 
 - Row 1 ran under the first method, which paused the whole run with `memguard.sh` while
   memory was short; the pauses cost 86 games on time (47 by the old build, 39 by the new).
-  They fall on both sides about equally and the result stands, but from row 2 on games are
-  played in batches and never paused. Row 1 also drew its openings from the whole UHO book
+  They fall on both sides about equally; without the 51 pairs that had one, the result is
+  +20.7 ± 11.4 with LLR +2.72, short of the bound. From row 2 on games are played in
+  batches and never paused. Row 1 also drew its openings from the whole UHO book
   and was stopped by fastchess's own SPRT; later rows use the fixed sample and
   `sprtstat.py`.
 - Row 2 was stopped to keep to one heavy job at a time on the shared machine, not at a cap.
@@ -483,7 +484,8 @@ Notes on single rows:
 - Row 5, like row 3, is most likely a small real gain (interval 3 to 17) that did not reach
   H1 within the cap.
 - Row 6 is a new test with new games, so its error rates hold; it was chosen because rows 3
-  and 5 had both leant positive. The machine was heavily loaded (load average up to 45) and
+  and 5 had both leant positive. It departs from one test per change: neither part passed
+  alone, so the cut-node reductions and the retuned weights went in together. The machine was heavily loaded (load average up to 45) and
   71 games were lost on time (33 by the new build, 38 by the old); without those pairs the
   result is +14.4 ± 8.4.
 - Row 7 lost 14 games on time (9 by the new build, 5 by the old).
