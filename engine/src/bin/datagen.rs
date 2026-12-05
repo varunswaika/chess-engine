@@ -80,7 +80,7 @@ fn main() {
         eprintln!("usage: datagen --out FILE [--threads 4] [--seconds 60] [--nodes 5000] [--seed 1]");
         std::process::exit(2);
     };
-    let threads: usize = value("--threads").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 4);
+    let threads: usize = value("--threads").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 64);
     let seconds: u64 = value("--seconds").and_then(|v| v.parse().ok()).unwrap_or(60);
     let nodes: u64 = value("--nodes").and_then(|v| v.parse().ok()).unwrap_or(5000);
     let seed: u64 = value("--seed").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);

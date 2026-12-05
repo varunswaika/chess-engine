@@ -1,7 +1,7 @@
 //! Trains the network of `nnue.rs` on what `datagen` writes.
 //!
 //!   train --data FILE [FILE ...] --out net.bin [--epochs 30] [--rate 0.001]
-//!         [--scale 400] [--lambda 0.5] [--threads 4]
+//!         [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]
 //!
 //! For each position the target is a blend of the game's result and the
 //! search score squashed to a winning chance, both from the side to move's
@@ -9,19 +9,53 @@
 //! The loss is the squared difference between that and the sigmoid of the
 //! network's output. Training is in floating point with Adam; the weights
 //! are then rounded to the integers the engine uses. The last twentieth of
-//! the data is held out and only reported on.
+//! the data is held out and only reported on. Files are read line by line
+//! and each position is packed into 32 bytes, so 100 million positions take
+//! about 3.2 GB.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::thread;
 
 use chess::bitboard::*;
 use chess::nnue::{feature, Network, HIDDEN, INPUTS, QA, QB};
 use chess::position::Position;
 
+/// A position packed into 32 bytes: the occupied squares, then for each of
+/// them in order of square a nibble with its colour and piece.
 struct Sample {
-    /// Inputs seen by the side to move, then by the other side.
-    inputs: [Vec<u16>; 2],
+    occupied: u64,
+    pieces: [u8; 16],
     target: f32,
+    side: u8,
+}
+
+impl Sample {
+    fn new(pos: &Position, target: f32) -> Sample {
+        let occupied = pos.occupied();
+        let mut pieces = [0u8; 16];
+        for (i, sq) in bits(occupied).enumerate() {
+            let colour = if pos.colours[WHITE] & bit(sq) != 0 { WHITE } else { BLACK };
+            let code = (colour * 6 + pos.board[sq] as usize) as u8;
+            pieces[i / 2] |= code << (4 * (i % 2));
+        }
+        Sample { occupied, pieces, target, side: pos.side as u8 }
+    }
+
+    /// Inputs seen by the side to move, then by the other side, and how many.
+    fn inputs(&self) -> ([[u16; 32]; 2], usize) {
+        let side = self.side as usize;
+        let mut inputs = [[0u16; 32]; 2];
+        let mut n = 0;
+        for (i, sq) in bits(self.occupied).enumerate().take(32) {
+            let code = (self.pieces[i / 2] >> (4 * (i % 2))) as usize & 15;
+            let (colour, piece) = (code / 6, code % 6);
+            inputs[0][i] = feature(side, colour, piece, sq) as u16;
+            inputs[1][i] = feature(side ^ 1, colour, piece, sq) as u16;
+            n = i + 1;
+        }
+        (inputs, n)
+    }
 }
 
 /// All the weights, or a gradient for them, as one flat vector: first
@@ -39,10 +73,11 @@ fn sigmoid(x: f32) -> f32 {
 /// The network's output for a sample; with `grad`, also adds the gradient
 /// of the squared error.
 fn forward(w: &[f32], sample: &Sample, grad: Option<&mut [f32]>) -> f32 {
+    let (all_inputs, n) = sample.inputs();
     let mut hidden = [[0f32; HIDDEN]; 2];
-    for (half, inputs) in hidden.iter_mut().zip(&sample.inputs) {
+    for (half, inputs) in hidden.iter_mut().zip(&all_inputs) {
         half.copy_from_slice(&w[BIAS..BIAS + HIDDEN]);
-        for &input in inputs {
+        for &input in &inputs[..n] {
             let column = &w[input as usize * HIDDEN..(input as usize + 1) * HIDDEN];
             for (h, c) in half.iter_mut().zip(column) {
                 *h += c;
@@ -70,7 +105,7 @@ fn forward(w: &[f32], sample: &Sample, grad: Option<&mut [f32]>) -> f32 {
             for (g, b) in grad[BIAS..BIAS + HIDDEN].iter_mut().zip(&back) {
                 *g += b;
             }
-            for &input in &sample.inputs[s] {
+            for &input in &all_inputs[s][..n] {
                 let column = &mut grad[input as usize * HIDDEN..(input as usize + 1) * HIDDEN];
                 for (g, b) in column.iter_mut().zip(&back) {
                     *g += b;
@@ -112,19 +147,20 @@ fn main() {
     };
     let (Some(out), false) = (value("--out"), files.is_empty()) else {
         eprintln!("usage: train --data FILE [FILE ...] --out net.bin [--epochs 30] [--rate 0.001]");
-        eprintln!("             [--scale 400] [--lambda 0.5] [--threads 4]");
+        eprintln!("             [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]");
         std::process::exit(2);
     };
     let epochs: usize = value("--epochs").and_then(|v| v.parse().ok()).unwrap_or(30);
     let rate: f32 = value("--rate").and_then(|v| v.parse().ok()).unwrap_or(0.001);
     let scale: i32 = value("--scale").and_then(|v| v.parse().ok()).unwrap_or(400);
     let lambda: f32 = value("--lambda").and_then(|v| v.parse().ok()).unwrap_or(0.5);
-    let threads: usize = value("--threads").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 4);
+    let threads: usize = value("--threads").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 64);
+    let batch: usize = value("--batch").and_then(|v| v.parse().ok()).unwrap_or(4096).max(1);
 
     let mut samples = Vec::new();
     for file in files {
-        let text = fs::read_to_string(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
-        for line in text.lines() {
+        let reader = BufReader::new(fs::File::open(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}")));
+        for line in reader.lines().map_while(Result::ok) {
             let mut parts = line.split(';');
             let (Some(fen), Some(score), Some(result)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let (Ok(pos), Ok(score), Ok(result)) =
@@ -134,17 +170,8 @@ fn main() {
             };
             // The file is from White's side; the network sees the side to move's.
             let (score, result) = if pos.side == WHITE { (score, result) } else { (-score, 1.0 - result) };
-            let mut inputs = [Vec::new(), Vec::new()];
-            for colour in [WHITE, BLACK] {
-                for piece in PAWN..=KING {
-                    for sq in bits(pos.pieces[piece] & pos.colours[colour]) {
-                        inputs[0].push(feature(pos.side, colour, piece, sq) as u16);
-                        inputs[1].push(feature(pos.side ^ 1, colour, piece, sq) as u16);
-                    }
-                }
-            }
             let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale as f32);
-            samples.push(Sample { inputs, target });
+            samples.push(Sample::new(&pos, target));
         }
     }
     let train = samples.len() * 19 / 20;
@@ -164,7 +191,7 @@ fn main() {
     w[OUT..OUT_BIAS].iter_mut().for_each(|x| *x = random() * 0.2);
 
     let (mut m, mut v) = (vec![0f32; PARAMS], vec![0f32; PARAMS]);
-    let (b1, b2, batch) = (0.9f32, 0.999f32, 4096);
+    let (b1, b2) = (0.9f32, 0.999f32);
     let mut order: Vec<u32> = (0..train as u32).collect();
     let mut step = 0;
     for epoch in 1..=epochs {
