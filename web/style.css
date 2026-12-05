@@ -609,6 +609,9 @@ label.check {
   gap: var(--site-space-4);
   align-items: center;
   padding: var(--site-space-4) var(--site-space-4) var(--site-space-6);
+  /* The room art runs to the window's edges and rounds out to whole art pixels, so it can pass
+     them by a pixel or two: cut it here, as body's clip does not stop the page scrolling. */
+  overflow-x: clip;
 }
 
 .intro,
