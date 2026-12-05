@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Downloads the tools the strength tests use into $CHESS_TOOLS and checks them:
-# fastchess 1.8.3-alpha, Stockfish 19 and two books from official-stockfish/books.
+# fastchess 1.8.3-alpha, Stockfish 19 and two books from official-stockfish/books,
+# plus a fixed 200,000-line sample of the UHO book for SPRTs.
 set -eu
 tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
 mkdir -p "$tools"; work=$(mktemp -d); cd "$work"
@@ -20,5 +21,9 @@ cp 8moves_v3.pgn UHO_Lichess_4852_v1.epd "$tools/"
 cd "$tools" && sha256sum -c <<'SUMS'
 5835239f88cc2c7511b177c32392a69f3ede21819cf0616f80a7f907cd21d17e  8moves_v3.pgn
 7a7f6470615a69c6cf23d565417701d38732876f480af90d67b42abade35644a  UHO_Lichess_4852_v1.epd
+SUMS
+shuf -n 200000 --random-source=<(yes) UHO_Lichess_4852_v1.epd > UHO_Lichess_4852_v1-200k.epd
+sha256sum -c <<'SUMS'
+cc84e6f17d2f874e58f2169c5aaf5cf5260e0be8997a801e4456ab8b8f958576  UHO_Lichess_4852_v1-200k.epd
 SUMS
 rm -rf "$work"

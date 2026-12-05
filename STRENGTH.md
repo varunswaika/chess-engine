@@ -401,9 +401,12 @@ strength" above still applies.
 From this round the games are played by [fastchess](https://github.com/Disservin/fastchess)
 with standard opening books, not by `match.rs`. The scripts are in `scripts/strength/`;
 `fetch-tools.sh` downloads and checks the tools (fastchess 1.8.3-alpha, Stockfish 19,
-`8moves_v3.pgn` and `UHO_Lichess_4852_v1.epd` from official-stockfish/books). Every run is
-at `nice -n 19`, at most 12 games at a time, and `memguard.sh` pauses the whole run while
-less than 6 GB of memory is available (it did not pause in any run below).
+`8moves_v3.pgn` and `UHO_Lichess_4852_v1.epd` from official-stockfish/books) and cuts a
+fixed 200,000-line sample of the UHO book. Every run is at `nice -n 19`, at most 12 games
+at a time, and is played in short batches; before each batch the run waits while less than
+6 GB of memory is available. Pausing a run mid-game (the first try, with `memguard.sh`)
+cost games on time, so no game is paused now. A run split into batches is one PGN per
+batch, and the scripts pair games by file and round.
 
 **Rating** (`gauntlet.sh`, then `rate.py`): the engine against Stockfish 19 with
 `UCI_LimitStrength` at `UCI_Elo` 2700, 2800 and 2900; 10 s + 0.1 s a game, one thread and
@@ -416,8 +419,11 @@ interval from game luck only.
 
 **SPRT** (`sprt.sh`): each change against the build before it, logistic Elo bounds [0, 5],
 α = β = 0.05, pentanomial, 5 s + 0.05 s a game, 16 MB hash, openings from
-`UHO_Lichess_4852_v1.epd` with colours swapped, the same adjudication, at most 7,000
-pairs. Only a change that accepts H1 is kept.
+the UHO sample with colours swapped, the same adjudication. `sprtstat.py` computes the
+log-likelihood ratio from the pentanomial counts after each batch of 4 × concurrency pairs
+and stops at ±2.94. A run that reaches its cap undecided (1,000 pairs from the fifth change
+on, because the machine gave about 1,200 games an hour) is not kept. Only a change that
+accepts H1 is kept.
 
 ### Starting point
 

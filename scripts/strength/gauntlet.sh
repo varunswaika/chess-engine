@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Rates engines against Stockfish 19 limited by UCI_Elo, with fastchess.
 #   gauntlet.sh OUTDIR ENGINE [ENGINE ...]
-# Each engine plays only the Stockfish levels, never another engine given here;
-# its name in the PGN is "engine" if there is one, else its file name.
-# LEVELS defaults to "2700 2800 2900"; ROUNDS (game pairs per level and engine) to 150.
-# Then: rate.py OUTDIR/games.pgn [NAME]
-set -eu
+# Each engine plays only the Stockfish levels, never another engine given
+# here; its name in the PGN is "engine" if there is one, else its file name.
+# LEVELS defaults to "2700 2800 2900"; ROUNDS (game pairs per level and
+# engine) to 150. 10 s + 0.1 s a game, 64 MB hash, one thread, 8moves_v3
+# openings with colours swapped. Played in batches of BATCH rounds (default
+# 5); before each batch the run waits while less than 6 GB of memory is
+# available, so no game is paused mid-play. Then: rate.py OUTDIR/*.pgn [NAME]
+set -u
 tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
-here=$(dirname "$(readlink -f "$0")")
 out=$1; shift
-levels=${LEVELS:-2700 2800 2900}; rounds=${ROUNDS:-150}
+levels=${LEVELS:-2700 2800 2900}; rounds=${ROUNDS:-150}; batch=${BATCH:-5}
 mkdir -p "$out"
 args=()
 for engine in "$@"; do
@@ -20,11 +22,16 @@ for elo in $levels; do
   args+=(-engine cmd="$tools/stockfish" name="sf$elo" option.Threads=1 option.Hash=64
          option.UCI_LimitStrength=true option.UCI_Elo="$elo")
 done
-exec "$here/memguard.sh" "$tools/fastchess" "${args[@]}" \
-  -each tc=10+0.1 \
-  -tournament gauntlet -seeds $# -rounds "$rounds" -games 2 -repeat \
-  -openings file="$tools/8moves_v3.pgn" format=pgn order=random -srand 20261205 \
-  -concurrency "${CONCURRENCY:-12}" -recover \
-  -resign movecount=3 score=1000 twosided=true \
-  -draw movenumber=40 movecount=8 score=10 \
-  -pgnout file="$out/games.pgn" -log file="$out/fastchess.log" level=err
+min_kb=$(( ${MIN_GB:-6} * 1024 * 1024 ))
+avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+for ((i = 0; i * batch < rounds; i++)); do
+  while [ "$(avail)" -lt "$min_kb" ]; do sleep 60; done
+  nice -n 19 "$tools/fastchess" "${args[@]}" \
+    -each tc=10+0.1 \
+    -tournament gauntlet -seeds $# -rounds "$batch" -games 2 -repeat \
+    -openings file="$tools/8moves_v3.pgn" format=pgn order=random -srand $((20261205 + i)) \
+    -concurrency "${CONCURRENCY:-12}" -recover \
+    -resign movecount=3 score=1000 twosided=true \
+    -draw movenumber=40 movecount=8 score=10 \
+    -pgnout file="$(printf "%s/games-%04d.pgn" "$out" "$i")" -log file="$out/fastchess.log" level=err > /dev/null
+done

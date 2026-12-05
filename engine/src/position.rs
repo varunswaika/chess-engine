@@ -222,7 +222,7 @@ impl Position {
         }
         // Each side has at most the pieces of a real game: eight pawns, and
         // extra pieces only in place of pawns that were promoted. Move lists
-        // hold 256 moves, which such positions never exceed.
+        // hold 256 moves; the most known in a legal position is 218.
         for colour in [WHITE, BLACK] {
             let count = |piece: usize| (pos.pieces[piece] & pos.colours[colour]).count_ones() as i32;
             let promoted = (count(KNIGHT) - 2).max(0)

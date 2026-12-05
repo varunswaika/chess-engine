@@ -8,18 +8,23 @@ Levels are combined weighted by precision. Prints a table and the estimate,
 then the estimate again with every pair that had a loss on time, an illegal
 move or a crash left out.
 
-  rate.py GAMES.pgn [NAME]     (NAME defaults to "engine")
+  rate.py GAMES.pgn [GAMES.pgn ...] [NAME]     (NAME defaults to "engine")
+
+Games pair by file and round, so a run split into one file per batch works.
 """
 import math, re, sys
 from collections import defaultdict
 
 def elo(p): return -400 * math.log10(1 / p - 1)
 
-name = sys.argv[2] if len(sys.argv) > 2 else "engine"
+files = [a for a in sys.argv[1:] if a.endswith(".pgn")]
+names = [a for a in sys.argv[1:] if not a.endswith(".pgn")]
+name = names[0] if names else "engine"
 games = defaultdict(list)   # opponent -> [(round, engine score, fault)]
-text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 faults = defaultdict(int)
-for block in re.split(r"\n\n(?=\[Event)", text):
+blocks = [(f, b) for f in files
+          for b in re.split(r"\n\n(?=\[Event)", open(f, encoding="utf-8", errors="replace").read())]
+for f, block in blocks:
     t = dict(re.findall(r'^\[(\w+) "([^"]*)"\]', block, re.M))
     if "Result" not in t or t["Result"] == "*": continue
     white, black, res = t["White"], t["Black"], t["Result"]
@@ -32,14 +37,14 @@ for block in re.split(r"\n\n(?=\[Event)", text):
     fault = term in ("time forfeit", "illegal move", "abandoned", "stalled")
     if fault:
         faults[(opp, term, name if s == 0 else opp)] += 1
-    games[opp].append((t.get("Round", "0"), s, fault))
+    games[opp].append(((f, t.get("Round", "0")), s, fault))
 
 def estimate(drop_faults):
   rows, wsum, wtot = [], 0.0, 0.0
   for opp in sorted(games, key=lambda o: int(o[2:])):
     level = int(opp[2:])
     by_round = defaultdict(list)
-    for r, s, f in games[opp]: by_round[r.split(".")[0]].append((s, f))
+    for r, s, f in games[opp]: by_round[r].append((s, f))
     kept = [v for v in by_round.values() if len(v) == 2 and not (drop_faults and any(f for _, f in v))]
     g = [(None, s) for v in kept for s, _ in v]
     pairs = [sum(s for s, _ in v) / 2 for v in kept]
