@@ -70,6 +70,9 @@ pub struct Searcher {
     counters: [[Move; 64]; 12],
     /// Piece and target of the move played at each ply, for `counters`.
     played: [usize; MAX_PLY],
+    /// Continuation history: how often a quiet (piece, target) move caused a
+    /// cutoff after a given (piece, target) move one ply back, then two.
+    continuation: [Vec<i32>; 2],
     evals: [i32; MAX_PLY],
     pv: Vec<[Move; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
@@ -84,6 +87,8 @@ pub struct Searcher {
 }
 
 const NO_COUNTER: usize = usize::MAX;
+/// (colour, piece, target square) combinations, the encoding of `played`.
+const PIECE_TO: usize = 12 * 64;
 
 impl Searcher {
     pub fn new(hash_megabytes: usize) -> Searcher {
@@ -101,6 +106,7 @@ impl Searcher {
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
+            continuation: [vec![0; PIECE_TO * PIECE_TO], vec![0; PIECE_TO * PIECE_TO]],
             evals: [0; MAX_PLY],
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
@@ -125,6 +131,7 @@ impl Searcher {
         self.history.fill(0);
         self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
+        self.continuation.iter_mut().for_each(|c| c.fill(0));
     }
 
     /// Finds the best move for the side to move. `on_info` is called after
@@ -243,6 +250,29 @@ impl Searcher {
     #[inline]
     fn history_index(side: usize, m: Move) -> usize {
         (side * 64 + m.from()) * 64 + m.to()
+    }
+
+    /// The continuation history slots of a quiet move at this ply, one and
+    /// two plies after the moves that led here (`None` after a null move or
+    /// near the root).
+    #[inline]
+    fn continuation_slots(&self, pos: &Position, m: Move, ply: usize) -> [Option<usize>; 2] {
+        let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
+        [1, 2].map(|back| {
+            ply.checked_sub(back).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER).map(|i| i * PIECE_TO + piece_to)
+        })
+    }
+
+    /// History and continuation history together: the order of quiet moves.
+    #[inline]
+    fn quiet_score(&self, pos: &Position, m: Move, ply: usize) -> i32 {
+        let mut score = self.history[Self::history_index(pos.side, m)];
+        for (table, slot) in self.continuation.iter().zip(self.continuation_slots(pos, m, ply)) {
+            if let Some(slot) = slot {
+                score += table[slot];
+            }
+        }
+        score
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,7 +511,7 @@ impl Searcher {
                     }
                     if alpha >= beta {
                         if quiet {
-                            self.reward_quiet(side, m, depth, ply, &quiets[..quiet_count]);
+                            self.reward_quiet(pos, m, depth, ply, &quiets[..quiet_count]);
                         }
                         break;
                     }
@@ -587,7 +617,8 @@ impl Searcher {
     /// Ordering: the table move, then captures that do not lose material by
     /// most valuable victim and least valuable attacker, the killer moves of
     /// this ply, the usual reply to the opponent's last move, quiet moves by
-    /// how often they have caused cutoffs, and last the losing captures.
+    /// how often they have caused cutoffs (alone and after the last two moves
+    /// played), and last the losing captures.
     fn score_moves(&self, pos: &Position, list: &MoveList, scores: &mut [i32; 256], tt_move: Move, ply: usize) {
         let killers = self.killers[ply];
         let counter = match ply.checked_sub(1).map(|p| self.played[p]) {
@@ -613,14 +644,15 @@ impl Searcher {
             } else if m == counter {
                 KILLER_SCORE - 1
             } else {
-                self.history[Self::history_index(pos.side, m)]
+                self.quiet_score(pos, m, ply)
             };
         }
     }
 
     /// A quiet move caused a cutoff: remember it, and mark down the quiet
     /// moves that were tried before it and did not.
-    fn reward_quiet(&mut self, side: usize, m: Move, depth: i32, ply: usize, failed: &[Move]) {
+    fn reward_quiet(&mut self, pos: &Position, m: Move, depth: i32, ply: usize, failed: &[Move]) {
+        let side = pos.side;
         if self.killers[ply][0] != m {
             self.killers[ply][1] = self.killers[ply][0];
             self.killers[ply][0] = m;
@@ -632,9 +664,15 @@ impl Searcher {
         let bonus = (32 * depth * depth).min(2400);
         // The update shrinks as the value nears its limit, so scores stay
         // bounded and recent results count most.
+        let gravity = |h: &mut i32, bonus: i32| *h += bonus - *h * bonus.abs() / HISTORY_MAX;
         let mut update = |m: Move, bonus: i32| {
-            let h = &mut self.history[Self::history_index(side, m)];
-            *h += bonus - *h * bonus.abs() / HISTORY_MAX;
+            let slots = self.continuation_slots(pos, m, ply);
+            gravity(&mut self.history[Self::history_index(side, m)], bonus);
+            for (table, slot) in self.continuation.iter_mut().zip(slots) {
+                if let Some(slot) = slot {
+                    gravity(&mut table[slot], bonus);
+                }
+            }
         };
         update(m, bonus);
         for &other in failed {
