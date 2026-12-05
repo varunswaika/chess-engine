@@ -195,12 +195,12 @@ impl Searcher {
     fn search_root(&mut self, pos: &mut Position, depth: i32, previous: i32) -> i32 {
         self.root_move = Move::NONE;
         if depth < 5 || previous.abs() >= MATE_BOUND {
-            return self.negamax(pos, depth, -MATE, MATE, 0, false);
+            return self.negamax(pos, depth, -MATE, MATE, 0, false, false);
         }
         let mut margin = 25;
         let (mut alpha, mut beta) = (previous - margin, previous + margin);
         loop {
-            let score = self.negamax(pos, depth, alpha, beta, 0, false);
+            let score = self.negamax(pos, depth, alpha, beta, 0, false, false);
             if self.aborted {
                 return score;
             }
@@ -245,6 +245,7 @@ impl Searcher {
         (side * 64 + m.from()) * 64 + m.to()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
         pos: &mut Position,
@@ -253,6 +254,8 @@ impl Searcher {
         mut beta: i32,
         ply: usize,
         allow_null: bool,
+        // A zero-window node expected to fail high.
+        cut_node: bool,
     ) -> i32 {
         let root = ply == 0;
         let pv_node = beta - alpha > 1;
@@ -361,7 +364,7 @@ impl Searcher {
                 let reduction = 3 + depth / 4 + ((static_eval - beta) / 200).min(3);
                 pos.make_null();
                 self.played[ply] = NO_COUNTER;
-                let score = -self.negamax(pos, depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
+                let score = -self.negamax(pos, depth - 1 - reduction, -beta, -beta + 1, ply + 1, false, !cut_node);
                 pos.unmake_null();
                 if self.aborted {
                     return 0;
@@ -427,7 +430,7 @@ impl Searcher {
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             let mut score;
             if searched == 0 {
-                score = -self.negamax(pos, depth - 1, -beta, -alpha, ply + 1, true);
+                score = -self.negamax(pos, depth - 1, -beta, -alpha, ply + 1, true, !pv_node && !cut_node);
             } else {
                 // Later moves are expected to fail low: search them with a
                 // zero window, and quiet ones far down the list to a reduced
@@ -441,14 +444,17 @@ impl Searcher {
                     reduction += !improving as i32;
                     reduction -= self.history[Self::history_index(side, m)] / (HISTORY_MAX / 2);
                     reduction -= (scores[i] >= KILLER_SCORE - 1) as i32;
+                    // Where a cutoff is expected, a late quiet move is
+                    // unlikely to be the one that gives it.
+                    reduction += cut_node as i32;
                     reduction = reduction.clamp(0, depth - 2);
                 }
-                score = -self.negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+                score = -self.negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true, true);
                 if score > alpha && reduction > 0 {
-                    score = -self.negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+                    score = -self.negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true, !cut_node);
                 }
                 if score > alpha && score < beta {
-                    score = -self.negamax(pos, depth - 1, -beta, -alpha, ply + 1, true);
+                    score = -self.negamax(pos, depth - 1, -beta, -alpha, ply + 1, true, false);
                 }
             }
             pos.unmake(m);
