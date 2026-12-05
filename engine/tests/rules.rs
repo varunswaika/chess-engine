@@ -89,3 +89,19 @@ fn a_bad_fen_is_rejected() {
     assert!(Position::from_fen("8/8/8/8/8/8/8/8 w - - 0 1").is_err_and(|e| e.contains("king")));
     assert!(Position::from_fen("not a fen").is_err());
 }
+
+#[test]
+fn a_fen_with_more_pieces_than_a_game_can_have_is_rejected() {
+    // 271 legal moves: more than a move list holds.
+    let crowded = "QQQQQQQK/Q6Q/Q6Q/Q6Q/Q6Q/Q6Q/BR5Q/kBQQQQQQ w - - 0 1";
+    assert!(Position::from_fen(crowded).is_err_and(|e| e.contains("pieces")));
+    assert!(Position::from_fen("4k3/8/8/8/8/8/PPPPPPPP/QQQQKQQQ w - - 0 1").is_err());
+    // Seven queens and no pawns is possible.
+    assert!(Position::from_fen("4k3/8/8/8/8/8/8/QQQQKQQQ w - - 0 1").is_ok());
+}
+
+#[test]
+fn move_counters_from_a_fen_are_capped() {
+    let pos = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 65535 65535").unwrap();
+    assert_eq!((pos.halfmove, pos.fullmove), (1000, 10000));
+}

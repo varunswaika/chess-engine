@@ -220,6 +220,19 @@ impl Position {
         if pos.pieces[PAWN] & (RANK_1 | RANK_8) != 0 {
             return Err("pawns cannot stand on the first or last rank".into());
         }
+        // Each side has at most the pieces of a real game: eight pawns, and
+        // extra pieces only in place of pawns that were promoted. Move lists
+        // hold 256 moves, which such positions never exceed.
+        for colour in [WHITE, BLACK] {
+            let count = |piece: usize| (pos.pieces[piece] & pos.colours[colour]).count_ones() as i32;
+            let promoted = (count(KNIGHT) - 2).max(0)
+                + (count(BISHOP) - 2).max(0)
+                + (count(ROOK) - 2).max(0)
+                + (count(QUEEN) - 1).max(0);
+            if count(PAWN) > 8 || promoted > 8 - count(PAWN) {
+                return Err("more pieces than a game can have".into());
+            }
+        }
 
         pos.side = match fields[1] {
             "w" => WHITE,
@@ -256,8 +269,10 @@ impl Position {
                 }
             }
         }
-        pos.halfmove = fields.get(4).and_then(|t| t.parse().ok()).unwrap_or(0);
-        pos.fullmove = fields.get(5).and_then(|t| t.parse().ok()).unwrap_or(1).max(1);
+        // Counters are capped well below the u16 limit, so a long game from
+        // such a FEN cannot wrap them.
+        pos.halfmove = fields.get(4).and_then(|t| t.parse().ok()).unwrap_or(0).min(1000);
+        pos.fullmove = fields.get(5).and_then(|t| t.parse().ok()).unwrap_or(1).clamp(1, 10000);
 
         pos.hash = pos.compute_hash();
         // The side that just moved cannot have left its king in check.
