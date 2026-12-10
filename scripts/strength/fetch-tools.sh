@@ -3,7 +3,7 @@
 # fastchess 1.8.3-alpha, Stockfish 19 and two books from official-stockfish/books,
 # plus a fixed 200,000-line sample of the UHO book for SPRTs.
 set -eu
-tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
+tools=${CHESS_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/chess-engine/tools}
 mkdir -p "$tools"; work=$(mktemp -d); cd "$work"
 get() { curl -fsSL -o "$1" "$2"; }
 get fc.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar

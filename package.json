@@ -1,5 +1,5 @@
 {
-  "name": "chess",
+  "name": "chess-engine",
   "version": "2.0.0",
   "description": "A chess engine and a browser board to play against it.",
   "type": "module",

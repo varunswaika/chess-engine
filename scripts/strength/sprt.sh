@@ -10,7 +10,7 @@
 # paused mid-play. Stops at a bound or after MAX_PAIRS pairs (default 7,000;
 # reaching it means not kept). START=N resumes a run at batch N.
 set -u
-tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
+tools=${CHESS_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/chess-engine/tools}
 here=$(dirname "$(readlink -f "$0")")
 new=$(readlink -f "$1"); base=$(readlink -f "$2"); out=$3
 elo0=${4:-0}; elo1=${5:-5}

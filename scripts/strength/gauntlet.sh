@@ -11,7 +11,7 @@
 # 5); before each batch the run waits while less than 6 GB of memory is
 # available, so no game is paused mid-play. Then: rate.py OUTDIR/*.pgn [NAME]
 set -u
-tools=${CHESS_TOOLS:-/var/tmp/claude-1000-data/chess/tools}
+tools=${CHESS_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/chess-engine/tools}
 out=$1; shift
 levels=${LEVELS:-2700 2800 2900}; rounds=${ROUNDS:-150}; batch=${BATCH:-5}
 mkdir -p "$out"
