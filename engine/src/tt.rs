@@ -9,6 +9,8 @@ pub const EXACT: u8 = 1;
 pub const LOWER: u8 = 2;
 /// The real score is at most the stored one (no move raised alpha).
 pub const UPPER: u8 = 3;
+/// Bit set in `Entry::bound` when the position appeared on a PV.
+const PV_FLAG: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
 pub struct Entry {
@@ -17,8 +19,21 @@ pub struct Entry {
     pub score: i16,
     pub eval: i16,
     pub depth: u8,
-    /// Zero marks an empty slot.
+    /// Lower two bits are the bound (zero marks an empty slot); bit two
+    /// records that the position was on a PV.
     pub bound: u8,
+}
+
+impl Entry {
+    #[inline]
+    pub fn bound(self) -> u8 {
+        self.bound & 3
+    }
+
+    #[inline]
+    pub fn is_pv(self) -> bool {
+        self.bound & PV_FLAG != 0
+    }
 }
 
 pub struct Table {
@@ -49,9 +64,11 @@ impl Table {
     }
 
     #[inline]
-    pub fn store(&mut self, hash: u64, best: Move, score: i32, eval: i32, depth: i32, bound: u8) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn store(&mut self, hash: u64, best: Move, score: i32, eval: i32, depth: i32, bound: u8, pv: bool) {
         let slot = self.slot(hash);
         let key = (hash >> 32) as u32;
+        let flags = bound | if pv { PV_FLAG } else { 0 };
         let old = &mut self.entries[slot];
         if old.key == key && old.bound != 0 {
             if bound != EXACT && depth + 3 < old.depth as i32 {
@@ -61,11 +78,11 @@ impl Table {
             if best == Move::NONE {
                 *old = Entry {
                     best: old.best,
-                    ..Entry { key, best, score: score as i16, eval: eval as i16, depth: depth as u8, bound }
+                    ..Entry { key, best, score: score as i16, eval: eval as i16, depth: depth as u8, bound: flags }
                 };
                 return;
             }
         }
-        *old = Entry { key, best, score: score as i16, eval: eval as i16, depth: depth as u8, bound };
+        *old = Entry { key, best, score: score as i16, eval: eval as i16, depth: depth as u8, bound: flags };
     }
 }

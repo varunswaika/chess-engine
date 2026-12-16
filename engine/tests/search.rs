@@ -76,6 +76,40 @@ fn always_returns_a_legal_move_however_tight_the_limit() {
 }
 
 #[test]
+fn singular_search_is_deterministic_and_returns_legal_moves() {
+    let fens = [
+        "r1bq2r1/b4pk1/p1pp1p2/1p2pP2/1P2P1PB/3P4/1PPQ2P1/R3K2R w - - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "2kr3r/ppp2ppp/2n5/8/1b1P4/2N1PN2/PP3PPP/R4RK1 b - - 0 12",
+    ];
+    for fen in fens {
+        let run = || {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let mut searcher = Searcher::new(4);
+            let outcome = searcher.search(&mut pos, &depth(6), &mut |_| {});
+            let best = outcome.best.unwrap();
+            assert!(chess::movegen::legal_moves(&pos).as_slice().contains(&best), "{fen}");
+            (move_to_uci(best), outcome.info.score, outcome.info.nodes)
+        };
+        assert_eq!(run(), run(), "{fen}");
+    }
+}
+
+#[test]
+fn finds_the_tactic_after_a_tight_limited_search_on_the_same_searcher() {
+    let fen = "r1bq2r1/b4pk1/p1pp1p2/1p2pP2/1P2P1PB/3P4/1PPQ2P1/R3K2R w - - 0 1";
+    let mut pos = Position::from_fen(fen).unwrap();
+    let mut searcher = Searcher::new(4);
+    let tight = Limits { nodes: Some(1), ..Limits::default() };
+    let first = searcher.search(&mut pos, &tight, &mut |_| {});
+    let first = first.best.unwrap();
+    assert!(chess::movegen::legal_moves(&pos).as_slice().contains(&first));
+    let outcome = searcher.search(&mut pos, &depth(6), &mut |_| {});
+    assert_eq!(move_to_uci(outcome.best.unwrap()), "d2h6");
+}
+
+#[test]
 fn mates_with_king_and_rook_against_king() {
     let mut pos = Position::from_fen("8/8/8/3k4/8/8/8/KR6 w - - 0 1").unwrap();
     let mut searcher = Searcher::new(4);
