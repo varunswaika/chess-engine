@@ -79,15 +79,17 @@ engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --nodes 5
 engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --nodes 5000 \
   --book "$HOME/.cache/chess-engine/tools/8moves_v3.pgn" --min-ply 16
 engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --binary
+engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --binary --net net.bin
 engine/target/release/train --data data/pos.0 data/pos.1 --out net.bin
 ```
 
 Text files (`PREFIX.THREAD`) hold `FEN;score;result` lines with White-relative centipawns and
 result; `--binary` writes 32-byte bulletformat records to `PREFIX.THREAD.bin`, and `train` reads
 either. `--book` takes an EPD or PGN opening book; `8moves_v3.pgn` gives balanced openings and
-`UHO_Lichess_4852_v1.epd` more varied ones. `--depth` sets a depth limit in place of (if
-`--nodes` is omitted) or alongside the node budget; `--min-ply` skips early positions and
-`--max-score` drops positions whose score is far from level.
+`UHO_Lichess_4852_v1.epd` more varied ones. `--net FILE` installs a CNN1/CNN2 network before
+workers start, so self-play moves and scores use it instead of the hand-written evaluation.
+`--depth` sets a depth limit in place of (if `--nodes` is omitted) or alongside the node budget;
+`--min-ply` skips early positions and `--max-score` drops positions whose score is far from level.
 
 ## Tests
 
