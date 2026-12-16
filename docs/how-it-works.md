@@ -159,12 +159,12 @@ Draws by repetition and the fifty-move rule are applied automatically rather tha
 flag fall is a draw only when the other side has a bare king or a single minor piece, which
 is simpler than the full rule. PGN import reads the first game and
 only its main line. The engine levels are not
-calibrated to ratings. The engine has no opening book or endgame tables, and searches on one
-thread. The evaluation is hand written with tuned weights. A small network evaluation (NNUE) is
-built and works, but with the data available it lost to the hand-written one, so it is off unless
-asked for (`setoption name EvalFile`). Its strength was measured only against strength-limited
-Stockfish in 10-second games (about 2800 on that scale; `STRENGTH.md` says what that does and
-does not mean).
+calibrated to ratings. The engine has an optional opening book and Syzygy root tablebases, both
+off by default, and searches on one thread. The hand-written evaluation is the default; example
+NNUE networks load with `setoption name EvalFile` (`engine/nets/net-64.bin` and
+`engine/nets/net-64-residual.bin`). With the residual network the engine measured about 2980
+on Stockfish's strength-limited `UCI_Elo` scale in 10-second games (2980 ± 18; `STRENGTH.md`
+says what that does and does not mean).
 
 ## The look
 

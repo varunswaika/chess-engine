@@ -519,3 +519,24 @@ limited Stockfish's scale is compressed: the gain shows at 2700 and 2900, not at
   and the earlier try on 1.37 million lost 191 Elo.
 - The improving flag again, run to a decision (row 2).
 - Buckets in the transposition table.
+
+
+## Current rating (16 December 2026)
+
+Measured main `e47b456` with `engine/nets/net-64-residual.bin` (scale-270 residual CNN1, width
+64) installed via `EvalFile`, using `gauntlet.sh` and `rate.py`: Stockfish 19 limited to
+`UCI_Elo` 3000, 3100 and 3190; 10 s + 0.1 s a game, one thread and 64 MB hash each,
+`8moves_v3.pgn` openings with colours swapped; 150 rounds per level (900 games); concurrency 8;
+no faults. Wall time 79 minutes; load average 15.4 to 7.7.
+
+| Stockfish `UCI_Elo` | Games | Result (this engine) | Score | Elo difference, 95% | Implied rating |
+| ------------------: | ----: | -------------------- | ----: | -------------------- | -------------: |
+|                3000 |   300 | +89 =101 −110        | 46.5% | −24 ± 32             |           2976 |
+|                3100 |   300 | +34 =111 −155        | 29.8% | −149 ± 34            |           2951 |
+|                3190 |   300 | +14 =125 −161        | 25.5% | −186 ± 29            |           3004 |
+|             Rating |   900 | +137 =337 −426       | 33.9% |                      |   **2980 ± 18** |
+
+Slope diagnostic: 0.88 ± 0.12 Elo per level (z vs 1 = −1.02, p = 0.308); 50% crossing
+2960 ± 42. The result is +92 ± 27 Elo over the 6 December `0e02ca7` baseline of 2888 ± 20,
+measured at different gauntlet levels. Fast screening SPRTs (2–3 s) estimated about 3045, so
+they overstated the gain at this time control; this 900-game gauntlet is the current rating.
