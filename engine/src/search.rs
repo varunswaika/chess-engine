@@ -153,6 +153,10 @@ impl Searcher {
             info.score = if pos.in_check() { -MATE } else { 0 };
             return Outcome { best: None, info };
         };
+        if pos.insufficient_material() || pos.halfmove >= 100 || pos.repetitions() >= 2 {
+            info.score = 0;
+            return Outcome { best: Some(first), info };
+        }
         let mut best = first;
         let mut stable = 0;
 
@@ -572,6 +576,15 @@ impl Searcher {
         }
         if ply >= MAX_PLY - 1 {
             return evaluate(pos);
+        }
+        if pos.insufficient_material() || pos.repetitions() > 0 {
+            return 0;
+        }
+        if pos.halfmove >= 100 {
+            // Checkmate on the hundredth half-move still wins.
+            let mut list = MoveList::new();
+            generate(pos, &mut list, false);
+            return if pos.in_check() && list.is_empty() { -MATE + ply as i32 } else { 0 };
         }
 
         // In check there is no "standing pat": every evasion must be tried.

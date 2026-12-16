@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::fs;
 
 use chess::bitboard::*;
-use chess::eval::{evaluate, terms, FEATURES, MAX_PHASE};
+use chess::eval::{evaluate, scale_factor, terms, FEATURES, MAX_PHASE};
 use chess::position::Position;
 use chess::weights::{ENDGAME, MATERIAL, MIDDLEGAME, WEIGHTS};
 
@@ -27,6 +27,7 @@ struct Data {
     starts: Vec<u32>,
     features: Vec<(u16, i8)>,
     phase: Vec<u8>,
+    scale: Vec<i32>,
     result: Vec<f32>,
 }
 
@@ -70,7 +71,8 @@ impl Data {
             eg += w[f as usize][1] * c as f64;
         }
         let phase = self.phase[i] as f64;
-        (mg * phase + eg * (MAX_PHASE as f64 - phase)) / MAX_PHASE as f64
+        let tapered = (mg * phase + eg * (MAX_PHASE as f64 - phase)) / MAX_PHASE as f64;
+        tapered * self.scale[i] as f64 / 100.0
     }
 
     fn loss(&self, range: std::ops::Range<usize>, w: &[[f64; 2]], k: f64) -> f64 {
@@ -101,7 +103,8 @@ fn main() {
     let tables = args.iter().any(|a| a == "--tables");
     let rate: f64 = value("--rate").and_then(|v| v.parse().ok()).unwrap_or(1.0);
 
-    let mut data = Data { starts: vec![0], features: Vec::new(), phase: Vec::new(), result: Vec::new() };
+    let mut data =
+        Data { starts: vec![0], features: Vec::new(), phase: Vec::new(), scale: Vec::new(), result: Vec::new() };
     let mut mismatches = 0;
     let start = initial();
     for file in files {
@@ -117,11 +120,13 @@ fn main() {
             extract(&pos, &mut data.features);
             data.starts.push(data.features.len() as u32);
             data.phase.push(pos.phase.min(MAX_PHASE) as u8);
+            data.scale.push(scale_factor(&pos));
             data.result.push(result.parse().expect("a result"));
-            // The features must reproduce the engine's evaluation exactly.
+            // The features must reproduce the engine's evaluation exactly
+            // (up to integer rounding).
             let i = data.len() - 1;
             let white = if pos.side == WHITE { evaluate(&pos) } else { -evaluate(&pos) };
-            if (data.eval(i, &start) - white as f64).abs() > 1.0 {
+            if (data.eval(i, &start) - white as f64).abs() > 2.0 {
                 mismatches += 1;
             }
         }
@@ -170,9 +175,10 @@ fn main() {
                 let p = sigmoid(k * data.eval(i, &w));
                 let d = 2.0 * (p - data.result[i] as f64) * p * (1.0 - p) * k * std::f64::consts::LN_10 / 400.0;
                 let phase = data.phase[i] as f64 / MAX_PHASE as f64;
+                let scale = data.scale[i] as f64 / 100.0;
                 for &(f, c) in &data.features[data.starts[i] as usize..data.starts[i + 1] as usize] {
-                    grad[f as usize][0] += d * c as f64 * phase;
-                    grad[f as usize][1] += d * c as f64 * (1.0 - phase);
+                    grad[f as usize][0] += d * c as f64 * phase * scale;
+                    grad[f as usize][1] += d * c as f64 * (1.0 - phase) * scale;
                 }
             }
             if !tables {
