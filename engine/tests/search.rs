@@ -42,6 +42,8 @@ fn evaluation_is_level_at_the_start_and_the_same_for_both_colours() {
         "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
         "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
         "2kr3r/ppp2ppp/2n5/8/1b1P4/2N1PN2/PP3PPP/R4RK1 b - - 0 12",
+        "4k3/1R6/8/8/8/8/4P3/4K3 w - - 0 1",
+        "r3k2r/1pp1ppp1/8/8/8/8/1PP1PPP1/R3K2R w KQkq - 0 1",
     ] {
         let (pos, flipped) = (Position::from_fen(fen).unwrap(), Position::from_fen(&mirrored(fen)).unwrap());
         assert_eq!(evaluate(&pos), evaluate(&flipped), "{fen}");

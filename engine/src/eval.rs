@@ -55,7 +55,12 @@ pub const TEMPO: usize = 26;
 /// Knights on the fourth to sixth rank, defended by a pawn, that no enemy
 /// pawn attacks.
 pub const OUTPOST: usize = 27;
-pub const FEATURES: usize = 28;
+/// Six features: a pawn defended by a pawn or standing beside a friendly
+/// pawn on the same rank, by how far it has advanced.
+pub const CONNECTED_PAWN: usize = 28;
+/// Rooks on the enemy's second rank.
+pub const ROOK_SEVENTH: usize = 34;
+pub const FEATURES: usize = 35;
 
 const TYPICAL_MOBILITY: [i32; 5] = [0, 4, 6, 7, 13];
 
@@ -100,7 +105,8 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         if our_pawns & file & ahead != 0 {
             add(DOUBLED_PAWN, 1);
         } else if their_pawns & (file | beside) & ahead == 0 {
-            add(PASSED_PAWN + if us == WHITE { rank } else { 7 - rank }, 1);
+            let progress = if us == WHITE { rank } else { 7 - rank };
+            add(PASSED_PAWN + progress.min(6), 1);
             let stop = if us == WHITE { sq + 8 } else { sq - 8 };
             add(PASSED_KING, distance(enemy_king, stop) - distance(our_king, stop));
             if pawn_attacks(them, sq) & our_pawns != 0 {
@@ -110,14 +116,25 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         if our_pawns & beside == 0 {
             add(ISOLATED_PAWN, 1);
         }
+        // A pawn is connected when another pawn defends it or stands beside
+        // it on the same rank.
+        let same_rank_beside = ((bit(sq) & !FILE_A) >> 1) | ((bit(sq) & !FILE_H) << 1);
+        if our_pawns & (pawn_attacks(them, sq) | same_rank_beside) != 0 {
+            let progress = if us == WHITE { rank.saturating_sub(1) } else { 6usize.saturating_sub(rank) };
+            add(CONNECTED_PAWN + progress.min(5), 1);
+        }
     }
     if (pos.pieces[BISHOP] & ours).count_ones() >= 2 {
         add(BISHOP_PAIR, 1);
     }
+    let seventh = if us == WHITE { 6 } else { 1 };
     for sq in bits(pos.pieces[ROOK] & ours) {
         let file = FILE_A << (sq & 7);
         if our_pawns & file == 0 {
             add(if their_pawns & file == 0 { ROOK_OPEN_FILE } else { ROOK_HALF_OPEN_FILE }, 1);
+        }
+        if sq / 8 == seventh {
+            add(ROOK_SEVENTH, 1);
         }
     }
 
