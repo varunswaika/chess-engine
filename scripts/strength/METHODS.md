@@ -25,18 +25,29 @@ Facts behind `scripts/strength/`. Quotes and limits from the sources listed belo
   independently underestimates the error. `sprtstat.py` and `rate.py` pair by file and
   `Round` tag, require two games with opposite colours, and skip invalid rounds with a
   warning.
-- `sprtstat.py` uses the logistic Elo GSPRT approximation
-  `LLR = (s1 - s0)(2p - s0 - s1) / (2 Var(pair)/N)`, with bounds
-  `log(beta/(1-alpha))` and `log((1-beta)/alpha)`; alpha = beta = 0.05 gives ±2.94.
-  It is the `LLR_alt2` approximation in Fishtest's `LLRcalc.py`.
+- `sprtstat.py` computes the exact pentanomial generalized SPRT LLR matching Fishtest
+  `LLRcalc.LLR_logistic`: for each hypothesis score `s0, s1`, solve the secular equation
+  for the constrained multinomial MLE (zero cells regularized to 1e-3 as in Fishtest) and
+  take the log-likelihood ratio. The normal approximation
+  `LLR = (s1 - s0)(2p - s0 - s1) / (2 Var(pair)/N)` (`LLR_alt2`) is reported alongside as
+  a cross-check. Bounds are `log(beta/(1-alpha))` and `log((1-beta)/alpha)`; alpha =
+  beta = 0.05 gives ±2.94. `--decide` uses the exact LLR; `--json` emits all stats.
 - Normalized Elo in Fishtest makes expected test length independent of draw rate and book;
-  logistic Elo bounds (used here for compatibility with STRENGTH.md) do not. Fishtest's
-  exact pentanomial LLR uses MLE expected probabilities, not just mean and variance.
-- Reaching a pair cap undecided is "not kept". `sprt.sh` defaults to 2,000 pairs as in
-  STRENGTH.md; a test can still overshoot the cap by one batch.
+  logistic Elo bounds (used here for compatibility with STRENGTH.md) do not.
+- Reaching a pair cap undecided is "not kept". `sprt.sh` defaults to 2,500 pairs per
+  PROTOCOL.md; a test can still overshoot the cap by one batch.
 - `rate.py` uses the sample variance of pair scores over n pairs (delta method to Elo) for
-  the 95% interval, and combines level estimates weighted by 1/SE². Faulty pairs are
-  dropped only in the second estimate.
+  the 95% interval, and combines level estimates weighted by 1/SE². It also fits a
+  fractional logistic regression of pair score on labelled `UCI_Elo` level with
+  cluster-robust SE by opening pair (files plus round, so the same opening across levels
+  is clustered), tests slope = 1, and reports the slope-free 50% crossing. Faulty pairs
+  are dropped in the sensitivity estimate. `--json` emits rows and diagnostics.
+- `ledger.py` appends `chess-engine-ledger/v1` JSONL records with all schema keys
+  (missing values null/empty), computing results from PGNs with the same analysis code.
+  `sprt.sh` and `gauntlet.sh` write a record per run/engine to `LEDGER_FILE` (default
+  `OUTDIR/ledger.jsonl`), including load/memory monitor samples, wall/child CPU seconds,
+  hashes and fault sensitivity. Seed, cap and `LEDGER_FILE`/`EXPERIMENT_ID` etc. are
+  passed through the environment.
 
 ## fastchess and openings
 
@@ -56,11 +67,14 @@ Facts behind `scripts/strength/`. Quotes and limits from the sources listed belo
   up as pair-score variance (pentanomial model absorbs pair correlation, not one-sided
   book bias).
 - `sprt.sh` accepts `NEW_NAME`, `BASE_NAME`, `NEW_OPTS`, `BASE_OPTS`, `SEED`, `START`,
-  `MAX_PAIRS`, `TC`, `HASH`, `CONCURRENCY`, `MIN_GB`.
+  `MAX_PAIRS`, `TC`, `HASH`, `CONCURRENCY`, `MIN_GB`, `LEDGER_FILE`, `EXPERIMENT_ID`,
+  `STAGE`, `FAMILY_ID`, `HYPOTHESIS_ID`, `BASE_COMMIT`, `BUILD_COMMAND`, `NOTES`,
+  `DEVIATION`.
 - `gauntlet.sh` accepts `LEVELS`, `ROUNDS`, `BATCH`, `TC`, `HASH`, `CONCURRENCY`,
-  `MIN_GB`, `ENGINE_OPTS`.
-- `test_strength.py` checks pentanomial LLR, decisions, faults, partial PGNs, pairing
-  validation and rating/fault removal on synthetic PGNs.
+  `MIN_GB`, `ENGINE_OPTS`, and the same ledger variables.
+- `test_strength.py` checks exact and approximate pentanomial LLR against Fishtest
+  fixtures, decisions, faults, partial PGNs, pairing validation, rating/slope/crossing,
+  ledger schema fields and null/empty defaults on synthetic PGNs.
 
 ## Sources
 

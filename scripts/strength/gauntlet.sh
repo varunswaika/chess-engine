@@ -12,11 +12,16 @@
 # one thread, 8moves_v3 openings with colours swapped. Played in batches of
 # BATCH rounds (default 5); before each batch the run waits while less than
 # 6 GB of memory is available, so no game is paused mid-play. Complete batch
-# files are skipped on rerun. Then: rate.py OUTDIR/*.pgn [NAME]
-# Environment: LEVELS, ROUNDS, BATCH, TC, HASH, CONCURRENCY, MIN_GB, ENGINE_OPTS
+# files are skipped on rerun. At the end appends one JSON ledger record per
+# engine to LEDGER_FILE (default OUTDIR/ledger.jsonl). Then:
+# rate.py OUTDIR/*.pgn [NAME]
+# Environment: LEVELS, ROUNDS, BATCH, TC, HASH, CONCURRENCY, MIN_GB,
+# ENGINE_OPTS, LEDGER_FILE, EXPERIMENT_ID, STAGE, FAMILY_ID, HYPOTHESIS_ID,
+# BASE_COMMIT, BUILD_COMMAND, NOTES, DEVIATION
 set -u
 tools=$(readlink -f "${CHESS_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/chess-engine/tools}")
 if [ $# -lt 2 ]; then echo "usage: gauntlet.sh OUTDIR ENGINE [ENGINE ...]" >&2; exit 1; fi
+here=$(dirname "$(readlink -f "$0")")
 out=$1; shift
 for engine in "$@"; do
   if [ ! -x "$engine" ]; then echo "gauntlet: missing engine: $engine" >&2; exit 1; fi
@@ -48,6 +53,7 @@ case " ${level_list[*]} " in *" 3190 "*)
   echo "gauntlet: note: UCI_Elo 3190 is Stockfish 19's maximum (skill level about 18.4); there is no 3200 setting." >&2 ;;
 esac
 engine_opts=(); [ -n "${ENGINE_OPTS:-}" ] && read -r -a engine_opts <<< "$ENGINE_OPTS"
+shopt -s nullglob
 min_kb=$(( ${MIN_GB:-6} * 1024 * 1024 ))
 avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
 wait_mem() {
@@ -59,6 +65,84 @@ wait_mem() {
 complete_games() {
   awk -F'"' '/^\[Result "/{ if ($2 != "*") n++ } END{print n+0}' "$1" 2>/dev/null
 }
+
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+start_epoch=$(date +%s)
+monfile="$out/.monitor"
+timefile="$out/.times"
+monpid=""
+cleanup() {
+  if [ -n "$monpid" ]; then
+    kill "$monpid" 2>/dev/null || true
+    wait "$monpid" 2>/dev/null || true
+  fi
+  rm -f "$monfile" "$timefile"
+}
+trap cleanup EXIT
+: > "$monfile"
+( while :; do
+    load=$(awk '{print $1}' /proc/loadavg)
+    mem=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+    printf '%s %s\n' "$load" "$mem" >> "$monfile"
+    sleep 5
+  done ) &
+monpid=$!
+
+metrics() {
+  load_start=$(awk 'NR==1{print $1}' "$monfile" 2>/dev/null)
+  load_end=$(awk 'END{print $1}' "$monfile" 2>/dev/null)
+  mem_min_gb=$(awk 'BEGIN{m=""} {if(m=="" || $2+0 < m+0) m=$2}
+    END{if(m!="") printf "%.2f\n", m/1048576}' "$monfile" 2>/dev/null)
+  wall=$(( $(date +%s) - start_epoch ))
+  times > "$timefile"
+  read -r cpu_user cpu_sys <<< "$(awk 'NR==2 {
+    split($1,a,"m"); split($2,b,"m"); sub(/s$/,"",a[2]); sub(/s$/,"",b[2]);
+    printf "%.3f %.3f", a[1]*60+a[2], b[1]*60+b[2]}' "$timefile")"
+  [ -n "${cpu_user:-}" ] || cpu_user=0
+  [ -n "${cpu_sys:-}" ] || cpu_sys=0
+  [ -n "${load_start:-}" ] || load_start=$(awk '{print $1}' /proc/loadavg)
+  [ -n "${load_end:-}" ] || load_end=$load_start
+  [ -n "${mem_min_gb:-}" ] || mem_min_gb=$(awk '/^MemAvailable:/{printf "%.2f\n", $2/1048576}' /proc/meminfo)
+}
+
+emit_ledger() {
+  local ename=$1 epath=$2
+  metrics
+  local ledger_file=${LEDGER_FILE:-$out/ledger.jsonl}
+  local pgns=("$out"/games-*-"$ename".pgn)
+  local pgn_args=()
+  local f
+  for f in "${pgns[@]}"; do pgn_args+=(--pgn "$f"); done
+  local levels_csv
+  levels_csv=$(IFS=,; echo "${level_list[*]}")
+  local args=( record --out "$ledger_file" --protocol-kind rating
+    --date-start "$started" --date-end "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    --new-name "$ename" --engine-name "$ename" --binary-new "$epath"
+    --options-new-json "{\"Hash\":$hash,\"Threads\":1}"
+    --options-base-json "{\"Hash\":$hash,\"Threads\":1,\"UCI_LimitStrength\":true,\"UCI_Elo\":[$levels_csv]}"
+    --tc "$tc"
+    --adjudication-json '{"resign_movecount":3,"resign_score":1000,"twosided":true,"draw_movenumber":40,"draw_movecount":8,"draw_score":10}'
+    --opening-book "$tools/8moves_v3.pgn"
+    --seed 20261205 --batch-pairs "$batch" --concurrency "${CONCURRENCY:-12}" --nice 19
+    --min-mem-gb "${MIN_GB:-6}" --levels "$levels"
+    --stockfish "$tools/stockfish" --fastchess "$tools/fastchess"
+    --load-start "$load_start" --load-end "$load_end" --mem-min-gb "$mem_min_gb"
+    --wall-seconds "$wall" --cpu-user-seconds "$cpu_user" --cpu-sys-seconds "$cpu_sys"
+    --stopped-reason fixed_complete --notes "${NOTES:-}" --deviation "${DEVIATION:-}"
+    --experiment-id "${EXPERIMENT_ID:-}"
+    --base-commit "${BASE_COMMIT:-}" --build-command "${BUILD_COMMAND:-}"
+    --rustc-version "${RUSTC_VERSION:-$(rustc --version 2>/dev/null || true)}"
+    "${pgn_args[@]}")
+  [ -n "${STAGE:-}" ] && args+=(--stage "$STAGE")
+  [ -n "${FAMILY_ID:-}" ] && args+=(--family-id "$FAMILY_ID")
+  [ -n "${HYPOTHESIS_ID:-}" ] && args+=(--hypothesis-id "$HYPOTHESIS_ID")
+  [ -n "${BENCH_NPS_BEFORE:-}" ] && args+=(--bench-nps-before "$BENCH_NPS_BEFORE")
+  [ -n "${BENCH_NPS_AFTER:-}" ] && args+=(--bench-nps-after "$BENCH_NPS_AFTER")
+  if [ ${#pgns[@]} -gt 0 ]; then
+    python3 -I "$here/ledger.py" "${args[@]}" || echo "gauntlet: ledger write failed" >&2
+  fi
+}
+
 for ((i = 0; i * batch < rounds; i++)); do
   r=$batch; rem=$((rounds - i * batch)); [ "$rem" -lt "$batch" ] && r=$rem
   for engine in "$@"; do
@@ -82,4 +166,8 @@ for ((i = 0; i * batch < rounds; i++)); do
       echo "gauntlet: fastchess failed on batch $i ($name)" >&2; exit 1
     fi
   done
+done
+for engine in "$@"; do
+  name=engine; [ $# -gt 1 ] && name=$(basename "$engine")
+  emit_ledger "$name" "$(readlink -f "$engine")"
 done
