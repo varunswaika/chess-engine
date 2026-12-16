@@ -53,6 +53,10 @@ case " ${level_list[*]} " in *" 3190 "*)
   echo "gauntlet: note: UCI_Elo 3190 is Stockfish 19's maximum (skill level about 18.4); there is no 3200 setting." >&2 ;;
 esac
 engine_opts=(); [ -n "${ENGINE_OPTS:-}" ] && read -r -a engine_opts <<< "$ENGINE_OPTS"
+ledger_engine_opts=()
+for option in "${engine_opts[@]}"; do
+  case $option in option.*=*) ledger_engine_opts+=(--option-new "${option#option.}") ;; esac
+done
 shopt -s nullglob
 min_kb=$(( ${MIN_GB:-6} * 1024 * 1024 ))
 avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
@@ -120,6 +124,7 @@ emit_ledger() {
     --new-name "$ename" --engine-name "$ename" --binary-new "$epath"
     --options-new-json "{\"Hash\":$hash,\"Threads\":1}"
     --options-base-json "{\"Hash\":$hash,\"Threads\":1,\"UCI_LimitStrength\":true,\"UCI_Elo\":[$levels_csv]}"
+    "${ledger_engine_opts[@]}"
     --tc "$tc"
     --adjudication-json '{"resign_movecount":3,"resign_score":1000,"twosided":true,"draw_movenumber":40,"draw_movecount":8,"draw_score":10}'
     --opening-book "$tools/8moves_v3.pgn"

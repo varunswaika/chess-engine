@@ -53,6 +53,14 @@ fi
 case $seed in ''|*[!0-9]*) echo "sprt: bad SEED: $seed" >&2; exit 1 ;; esac
 new_opts=(); [ -n "${NEW_OPTS:-}" ] && read -r -a new_opts <<< "$NEW_OPTS"
 base_opts=(); [ -n "${BASE_OPTS:-}" ] && read -r -a base_opts <<< "$BASE_OPTS"
+ledger_new_opts=()
+for option in "${new_opts[@]}"; do
+  case $option in option.*=*) ledger_new_opts+=(--option-new "${option#option.}") ;; esac
+done
+ledger_base_opts=()
+for option in "${base_opts[@]}"; do
+  case $option in option.*=*) ledger_base_opts+=(--option-new "${option#option.}") ;; esac
+done
 
 min_kb=$(( ${MIN_GB:-6} * 1024 * 1024 ))
 avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
@@ -132,6 +140,7 @@ emit_ledger() {
     --binary-new "$new" --binary-base "$base"
     --options-new-json "{\"Hash\":$hash,\"Threads\":1}"
     --options-base-json "{\"Hash\":$hash,\"Threads\":1}"
+    "${ledger_new_opts[@]}" "${ledger_base_opts[@]}"
     --tc "$tc"
     --adjudication-json '{"resign_movecount":3,"resign_score":1000,"twosided":true,"draw_movenumber":40,"draw_movecount":8,"draw_score":10}'
     --elo0 "$elo0" --elo1 "$elo1" --alpha 0.05 --beta 0.05 --cap-pairs "$max"
