@@ -84,6 +84,9 @@ pub struct Searcher {
     can_abort: bool,
     root_move: Move,
     root_score: i32,
+    /// The best move so far at the root, searched first regardless of the
+    /// transposition table entry.
+    root_best: Move,
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -118,6 +121,7 @@ impl Searcher {
             can_abort: false,
             root_move: Move::NONE,
             root_score: 0,
+            root_best: Move::NONE,
         }
     }
 
@@ -145,6 +149,7 @@ impl Searcher {
         self.can_abort = false;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history.iter_mut().for_each(|h| *h /= 2);
+        self.root_best = self.tt.probe(pos.hash).map_or(Move::NONE, |entry| entry.best);
 
         let mut root = MoveList::new();
         generate(pos, &mut root, false);
@@ -167,7 +172,14 @@ impl Searcher {
                 best = self.root_move;
                 info.score = if self.aborted { self.root_score } else { score };
             }
+            self.root_best = best;
             if self.aborted {
+                let pv = &self.pv[0][..self.pv_len[0]];
+                if pv.first() == Some(&best) {
+                    info.pv = pv.to_vec();
+                } else if info.pv.first() != Some(&best) {
+                    info.pv = vec![best];
+                }
                 break;
             }
             stable = if best == previous { stable + 1 } else { 0 };
@@ -196,27 +208,46 @@ impl Searcher {
         Outcome { best: Some(best), info }
     }
 
-    /// One iteration. From depth 5 the window is a narrow band around the
+    /// One iteration. From depth 5 the window is a band around the
     /// previous score, widened and searched again when the score falls
-    /// outside it.
+    /// outside it. The failing bound moves and the width doubles; on a fail
+    /// high alpha also rises to the bottom of the wider window, as in
+    /// Stockfish. Both bounds stay within the mate range.
     fn search_root(&mut self, pos: &mut Position, depth: i32, previous: i32) -> i32 {
         self.root_move = Move::NONE;
         if depth < 5 || previous.abs() >= MATE_BOUND {
-            return self.negamax(pos, depth, -MATE, MATE, 0, false, false);
+            let score = self.negamax(pos, depth, -MATE, MATE, 0, false, false);
+            if self.root_move != Move::NONE {
+                self.root_best = self.root_move;
+            }
+            return score;
         }
-        let mut margin = 25;
-        let (mut alpha, mut beta) = (previous - margin, previous + margin);
+        let mut delta = 25;
+        let mut alpha = (previous - delta).max(-MATE);
+        let mut beta = (previous + delta).min(MATE);
+        let mut proven = (Move::NONE, 0);
         loop {
+            self.root_move = Move::NONE;
             let score = self.negamax(pos, depth, alpha, beta, 0, false, false);
+            if self.root_move != Move::NONE {
+                self.root_best = self.root_move;
+                proven = (self.root_move, self.root_score);
+            }
             if self.aborted {
+                if self.root_move == Move::NONE && proven.0 != Move::NONE {
+                    self.root_move = proven.0;
+                    self.root_score = proven.1;
+                }
                 return score;
             }
-            margin *= 2;
             if score <= alpha {
                 beta = (alpha + beta) / 2;
-                alpha = if margin > 800 { -MATE } else { score - margin };
+                delta = (delta * 2).min(MATE);
+                alpha = (score - delta).max(-MATE);
             } else if score >= beta {
-                beta = if margin > 800 { MATE } else { score + margin };
+                alpha = alpha.max(beta - delta);
+                delta = (delta * 2).min(MATE);
+                beta = (score + delta).min(MATE);
             } else {
                 return score;
             }
@@ -405,8 +436,9 @@ impl Searcher {
             }
         }
         // With no move from the table, ordering is poor and a full-depth
-        // search is expensive: look a little less deep.
-        if depth >= 4 && tt_move == Move::NONE && !in_check {
+        // search is expensive: look a little less deep. Not at the root,
+        // where the move list gives the order.
+        if depth >= 4 && tt_move == Move::NONE && !in_check && !root {
             depth -= 1;
         }
 
@@ -626,7 +658,9 @@ impl Searcher {
             _ => Move::NONE,
         };
         for (i, &m) in list.as_slice().iter().enumerate() {
-            scores[i] = if m == tt_move {
+            scores[i] = if ply == 0 && m == self.root_best {
+                TT_MOVE_SCORE + 1
+            } else if m == tt_move {
                 TT_MOVE_SCORE
             } else if !m.is_quiet() {
                 // An en passant victim is not on the target square.
