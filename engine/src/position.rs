@@ -4,7 +4,7 @@
 
 use crate::bitboard::*;
 use crate::eval::{piece_square, PHASE_WEIGHT};
-use crate::nnue::{network, Accumulator};
+use crate::nnue::network;
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -126,6 +126,7 @@ struct Undo {
     castling: u8,
     ep: u8,
     halfmove: u16,
+    fullmove: u16,
     hash: u64,
     mg: i32,
     eg: i32,
@@ -154,9 +155,9 @@ pub struct Position {
     pub eg: i32,
     pub phase: i32,
     stack: Vec<Undo>,
-    /// The network's first-layer sums, one per position on the line being
-    /// searched; empty when no network is installed.
-    accumulators: Vec<Accumulator>,
+    /// The network's first-layer sums, two halves for each position on the
+    /// line being searched, kept flat; empty when no network is installed.
+    accumulators: Vec<i16>,
     /// Set while a move is taken back: the accumulator is popped, not updated.
     undoing: bool,
 }
@@ -185,7 +186,7 @@ impl Position {
             eg: 0,
             phase: 0,
             stack: Vec::with_capacity(256),
-            accumulators: network().map(|n| vec![n.empty()]).unwrap_or_default(),
+            accumulators: network().map(|n| n.empty()).unwrap_or_default(),
             undoing: false,
         };
 
@@ -197,6 +198,9 @@ impl Position {
             let mut file = 0;
             for c in rank.chars() {
                 if let Some(skip) = c.to_digit(10) {
+                    if !(1..=8).contains(&skip) {
+                        return Err(format!("bad empty count '{c}' in FEN"));
+                    }
                     file += skip as usize;
                 } else {
                     let piece = "pnbrqk".find(c.to_ascii_lowercase()).ok_or(format!("bad piece '{c}' in FEN"))?;
@@ -263,7 +267,7 @@ impl Position {
                 if rank_ok
                     && pos.board[sq] == EMPTY
                     && pos.pieces[PAWN] & pos.colours[them] & bit(pushed) != 0
-                    && pawn_attacks(them, sq) & pos.pieces[PAWN] & pos.colours[pos.side] != 0
+                    && pos.ep_capture_legal(pos.side, sq)
                 {
                     pos.ep = sq as u8;
                 }
@@ -350,10 +354,10 @@ impl Position {
         self.mg += mg;
         self.eg += eg;
         self.phase += PHASE_WEIGHT[piece];
-        if !self.undoing {
-            if let (Some(top), Some(network)) = (self.accumulators.last_mut(), network()) {
-                network.add(top, colour, piece, sq);
-            }
+        if !self.undoing && !self.accumulators.is_empty() {
+            let network = network().expect("an accumulator needs an installed network");
+            let top = self.accumulators.len() - 2 * network.hidden();
+            network.add(&mut self.accumulators[top..], colour, piece, sq);
         }
     }
 
@@ -367,10 +371,10 @@ impl Position {
         self.mg -= mg;
         self.eg -= eg;
         self.phase -= PHASE_WEIGHT[piece];
-        if !self.undoing {
-            if let (Some(top), Some(network)) = (self.accumulators.last_mut(), network()) {
-                network.remove(top, colour, piece, sq);
-            }
+        if !self.undoing && !self.accumulators.is_empty() {
+            let network = network().expect("an accumulator needs an installed network");
+            let top = self.accumulators.len() - 2 * network.hidden();
+            network.remove(&mut self.accumulators[top..], colour, piece, sq);
         }
     }
 
@@ -380,6 +384,7 @@ impl Position {
             castling: self.castling,
             ep: self.ep,
             halfmove: self.halfmove,
+            fullmove: self.fullmove,
             hash: self.hash,
             mg: self.mg,
             eg: self.eg,
@@ -392,6 +397,7 @@ impl Position {
         self.castling = undo.castling;
         self.ep = undo.ep;
         self.halfmove = undo.halfmove;
+        self.fullmove = undo.fullmove;
         self.hash = undo.hash;
         self.mg = undo.mg;
         self.eg = undo.eg;
@@ -408,15 +414,17 @@ impl Position {
         let captured_sq = if kind == Move::EN_PASSANT { to ^ 8 } else { to };
         let captured = if m.is_capture() { self.board[captured_sq] } else { EMPTY };
         self.save(captured);
-        if let Some(&top) = self.accumulators.last() {
-            self.accumulators.push(top);
+        if !self.accumulators.is_empty() {
+            let stride = 2 * network().expect("an accumulator needs an installed network").hidden();
+            let top = self.accumulators.len() - stride;
+            self.accumulators.extend_from_within(top..);
         }
 
         if self.ep != NO_SQUARE {
             self.hash ^= ep_key(self.ep);
             self.ep = NO_SQUARE;
         }
-        self.halfmove += 1;
+        self.halfmove = self.halfmove.saturating_add(1);
         if captured != EMPTY {
             self.remove(them, captured as usize, captured_sq);
             self.halfmove = 0;
@@ -428,7 +436,7 @@ impl Position {
             self.halfmove = 0;
             if kind == Move::DOUBLE_PUSH {
                 let passed = (from + to) / 2;
-                if pawn_attacks(us, passed) & self.pieces[PAWN] & self.colours[them] != 0 {
+                if self.ep_capture_legal(them, passed) {
                     self.ep = passed as u8;
                     self.hash ^= ep_key(self.ep);
                 }
@@ -449,14 +457,18 @@ impl Position {
         self.side = them;
         self.hash ^= ZOBRIST[SIDE_KEY];
         if us == BLACK {
-            self.fullmove += 1;
+            self.fullmove = self.fullmove.saturating_add(1);
         }
     }
 
     /// Takes back the last move, which must be `m`.
     pub fn unmake(&mut self, m: Move) {
         self.undoing = true;
-        self.accumulators.pop();
+        if !self.accumulators.is_empty() {
+            let stride = 2 * network().expect("an accumulator needs an installed network").hidden();
+            let len = self.accumulators.len();
+            self.accumulators.truncate(len - stride);
+        }
         self.side ^= 1;
         let (us, them) = (self.side, self.side ^ 1);
         let (from, to, kind) = (m.from(), m.to(), m.kind());
@@ -478,16 +490,24 @@ impl Position {
             self.colours[them] |= bit(captured_sq);
             self.board[captured_sq] = captured;
         }
-        if us == BLACK {
-            self.fullmove -= 1;
-        }
         self.undoing = false;
+    }
+
+    /// The network's current accumulator, White's half then Black's, if a
+    /// network is installed and this position has one.
+    pub fn accumulator(&self) -> Option<&[i16]> {
+        let stride = 2 * network()?.hidden();
+        let top = self.accumulators.len().checked_sub(stride)?;
+        Some(&self.accumulators[top..])
     }
 
     /// The network's evaluation for the side to move, if one is installed.
     #[inline]
     pub fn network_eval(&self) -> Option<i32> {
-        Some(network()?.evaluate(self.accumulators.last()?, self.side))
+        let network = network()?;
+        let stride = 2 * network.hidden();
+        let top = self.accumulators.len().checked_sub(stride)?;
+        Some(network.evaluate(&self.accumulators[top..], self.side))
     }
 
     /// Passes the turn. Only the search does this.
@@ -497,7 +517,7 @@ impl Position {
             self.hash ^= ep_key(self.ep);
             self.ep = NO_SQUARE;
         }
-        self.halfmove += 1;
+        self.halfmove = self.halfmove.saturating_add(1);
         self.side ^= 1;
         self.hash ^= ZOBRIST[SIDE_KEY];
     }
@@ -554,6 +574,21 @@ impl Position {
         self.checkers() != 0
     }
 
+    /// True when `capturer` has a legal en passant capture onto `ep`.
+    fn ep_capture_legal(&self, capturer: usize, ep: usize) -> bool {
+        let captured = ep ^ 8;
+        let froms = pawn_attacks(capturer ^ 1, ep) & self.pieces[PAWN] & self.colours[capturer];
+        if froms == 0 {
+            return false;
+        }
+        let king = self.king_square(capturer);
+        let occupied = self.occupied();
+        bits(froms).any(|from| {
+            let after = (occupied ^ bit(from) ^ bit(captured)) | bit(ep);
+            self.attackers_to(king, after) & self.colours[capturer ^ 1] & !bit(captured) == 0
+        })
+    }
+
     /// True when the side has something other than king and pawns.
     pub fn has_pieces(&self, colour: usize) -> bool {
         self.colours[colour] & !(self.pieces[PAWN] | self.pieces[KING]) != 0
@@ -578,11 +613,14 @@ impl Position {
     /// target square, each side always capturing with its cheapest piece,
     /// win at least `threshold` centipawns?
     pub fn see_at_least(&self, m: Move, threshold: i32) -> bool {
-        if m.kind() != Move::QUIET && m.kind() != Move::CAPTURE && m.kind() != Move::DOUBLE_PUSH {
+        if !matches!(m.kind(), Move::QUIET | Move::CAPTURE | Move::EN_PASSANT | Move::DOUBLE_PUSH) {
             return threshold <= 0;
         }
         let (from, to) = (m.from(), m.to());
-        let mut swap = SEE_VALUE[self.board[to] as usize] - threshold;
+        let en_passant = m.kind() == Move::EN_PASSANT;
+        let captured_sq = if en_passant { to ^ 8 } else { to };
+        let victim = if en_passant { SEE_VALUE[PAWN] } else { SEE_VALUE[self.board[to] as usize] };
+        let mut swap = victim - threshold;
         if swap < 0 {
             return false;
         }
@@ -590,7 +628,7 @@ impl Position {
         if swap <= 0 {
             return true;
         }
-        let mut occupied = (self.occupied() ^ bit(from)) | bit(to);
+        let mut occupied = (self.occupied() ^ bit(from) ^ if en_passant { bit(captured_sq) } else { 0 }) | bit(to);
         let mut attackers = self.attackers_to(to, occupied);
         let diagonal = self.pieces[BISHOP] | self.pieces[QUEEN];
         let straight = self.pieces[ROOK] | self.pieces[QUEEN];

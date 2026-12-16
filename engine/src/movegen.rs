@@ -14,6 +14,7 @@ use crate::bitboard::*;
 use crate::position::{Move, Position, NO_SQUARE};
 
 /// A fixed-size list; no position has more than 218 legal moves.
+#[derive(Clone, Copy)]
 pub struct MoveList {
     moves: [Move; 256],
     len: usize,
@@ -22,6 +23,10 @@ pub struct MoveList {
 impl MoveList {
     pub fn new() -> MoveList {
         MoveList { moves: [Move::NONE; 256], len: 0 }
+    }
+    /// Empties the list without clearing its storage.
+    pub fn clear(&mut self) {
+        self.len = 0;
     }
     #[inline]
     fn push(&mut self, from: usize, to: usize, kind: u16) {

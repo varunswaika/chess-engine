@@ -4,7 +4,7 @@
 use chess::game::{position_from_moves, status};
 use chess::movegen::legal_moves;
 use chess::notation::{find_move, move_to_san, move_to_uci};
-use chess::position::{Position, START_FEN};
+use chess::position::{parse_square, Position, NO_SQUARE, START_FEN};
 
 fn after(fen: &str, moves: &str) -> Position {
     position_from_moves(fen, &moves.split_whitespace().collect::<Vec<_>>()).unwrap()
@@ -85,9 +85,72 @@ fn the_hash_is_kept_in_step_through_moves_and_undo() {
 }
 
 #[test]
+fn en_passant_right_exists_only_when_the_capture_is_legal() {
+    // White's g5 pawn could capture f6 en passant on the board, but doing so
+    // would expose the h5 king to the a5 rook.
+    let pinned = Position::from_fen("4k3/8/8/r4pPK/8/8/8/8 w - f6 0 1").unwrap();
+    let plain = Position::from_fen("4k3/8/8/r4pPK/8/8/8/8 w - - 0 1").unwrap();
+    assert_eq!(pinned.ep, NO_SQUARE);
+    assert_eq!(pinned.hash, plain.hash);
+    assert_eq!(pinned.fen(), plain.fen());
+
+    let mut pos = Position::from_fen("4k3/5p2/8/r5PK/8/8/8/8 b - - 0 1").unwrap();
+    let m = find_move(&pos, "f7f5").unwrap();
+    pos.make(m);
+    assert_eq!(pos.ep, NO_SQUARE);
+    assert_eq!(pos.hash, pos.compute_hash());
+    let equivalent = Position::from_fen("4k3/8/8/r4pPK/8/8/8/8 w - - 0 2").unwrap();
+    assert_eq!(pos.fen(), equivalent.fen());
+    assert_eq!(pos.hash, equivalent.hash);
+
+    let legal = Position::from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+    assert_eq!(legal.ep, parse_square("d6").unwrap() as u8);
+    assert_eq!(legal.hash, legal.compute_hash());
+    let mut pos = Position::from_fen("4k3/3p4/8/4P3/8/8/8/4K3 b - - 0 1").unwrap();
+    let m = find_move(&pos, "d7d5").unwrap();
+    pos.make(m);
+    assert_eq!(pos.ep, parse_square("d6").unwrap() as u8);
+    assert_eq!(pos.hash, pos.compute_hash());
+}
+
+#[test]
+fn see_counts_the_en_passant_victim_and_removes_it_from_occupancy() {
+    let undefended = Position::from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+    let m = find_move(&undefended, "e5d6").unwrap();
+    assert!(undefended.see_at_least(m, 99));
+    assert!(!undefended.see_at_least(m, 101));
+
+    let defended = Position::from_fen("3rk3/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+    let m = find_move(&defended, "e5d6").unwrap();
+    assert!(defended.see_at_least(m, 0));
+    assert!(!defended.see_at_least(m, 1));
+
+    // Only after the captured d5 pawn leaves the board does the d1 rook
+    // attack the d6 pawn.
+    let xray = Position::from_fen("4k3/8/8/3pP3/7K/8/8/3r4 w - d6 0 1").unwrap();
+    let m = find_move(&xray, "e5d6").unwrap();
+    assert!(!xray.see_at_least(m, 50));
+}
+
+#[test]
 fn a_bad_fen_is_rejected() {
     assert!(Position::from_fen("8/8/8/8/8/8/8/8 w - - 0 1").is_err_and(|e| e.contains("king")));
     assert!(Position::from_fen("not a fen").is_err());
+    assert!(Position::from_fen("80/8/8/8/8/8/8/4K2k w - - 0 1").is_err());
+}
+
+#[test]
+fn insufficient_material_follows_dead_positions() {
+    let none = |fen: &str| reason(&Position::from_fen(fen).unwrap());
+    // Two knights cannot force mate, but checkmate is possible with help, so
+    // the position is not dead.
+    assert_eq!(none("8/8/4k3/8/8/8/4KNN1/8 w - - 0 1"), None);
+    // Bishops on the same colour can never mate.
+    assert_eq!(none("8/8/4k3/8/5B2/8/4K3/2B5 w - - 0 1"), Some("insufficient material"));
+    // Opposite-coloured bishops can.
+    assert_eq!(none("8/8/4k3/8/8/8/4K3/2B2B2 w - - 0 1"), None);
+    // Knight and knight can mate with the opponent's piece blocking.
+    assert_eq!(none("8/8/4k1n1/8/8/8/4K1N1/8 w - - 0 1"), None);
 }
 
 #[test]

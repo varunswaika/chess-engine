@@ -55,7 +55,12 @@ pub const TEMPO: usize = 26;
 /// Knights on the fourth to sixth rank, defended by a pawn, that no enemy
 /// pawn attacks.
 pub const OUTPOST: usize = 27;
-pub const FEATURES: usize = 28;
+/// Six features: a pawn defended by a pawn or standing beside a friendly
+/// pawn on the same rank, by how far it has advanced.
+pub const CONNECTED_PAWN: usize = 28;
+/// Rooks on the enemy's second rank.
+pub const ROOK_SEVENTH: usize = 34;
+pub const FEATURES: usize = 35;
 
 const TYPICAL_MOBILITY: [i32; 5] = [0, 4, 6, 7, 13];
 
@@ -100,7 +105,8 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         if our_pawns & file & ahead != 0 {
             add(DOUBLED_PAWN, 1);
         } else if their_pawns & (file | beside) & ahead == 0 {
-            add(PASSED_PAWN + if us == WHITE { rank } else { 7 - rank }, 1);
+            let progress = if us == WHITE { rank } else { 7 - rank };
+            add(PASSED_PAWN + progress.min(6), 1);
             let stop = if us == WHITE { sq + 8 } else { sq - 8 };
             add(PASSED_KING, distance(enemy_king, stop) - distance(our_king, stop));
             if pawn_attacks(them, sq) & our_pawns != 0 {
@@ -110,14 +116,25 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         if our_pawns & beside == 0 {
             add(ISOLATED_PAWN, 1);
         }
+        // A pawn is connected when another pawn defends it or stands beside
+        // it on the same rank.
+        let same_rank_beside = ((bit(sq) & !FILE_A) >> 1) | ((bit(sq) & !FILE_H) << 1);
+        if our_pawns & (pawn_attacks(them, sq) | same_rank_beside) != 0 {
+            let progress = if us == WHITE { rank.saturating_sub(1) } else { 6usize.saturating_sub(rank) };
+            add(CONNECTED_PAWN + progress.min(5), 1);
+        }
     }
     if (pos.pieces[BISHOP] & ours).count_ones() >= 2 {
         add(BISHOP_PAIR, 1);
     }
+    let seventh = if us == WHITE { 6 } else { 1 };
     for sq in bits(pos.pieces[ROOK] & ours) {
         let file = FILE_A << (sq & 7);
         if our_pawns & file == 0 {
             add(if their_pawns & file == 0 { ROOK_OPEN_FILE } else { ROOK_HALF_OPEN_FILE }, 1);
+        }
+        if sq / 8 == seventh {
+            add(ROOK_SEVENTH, 1);
         }
     }
 
@@ -162,17 +179,160 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     }
 }
 
+/// The square colour: 0 for a1, h8 and the other even-parity squares.
+#[inline]
+fn square_colour(sq: usize) -> usize {
+    ((sq & 7) + (sq >> 3)) & 1
+}
+
+/// Whether `side` has enough material to force mate on its own. Two knights
+/// cannot; a rook, a queen, bishop and knight or two bishops on opposite
+/// colours can.
+fn has_mating_material(pos: &Position, side: usize) -> bool {
+    let ours = pos.colours[side];
+    if (pos.pieces[QUEEN] | pos.pieces[ROOK]) & ours != 0 {
+        return true;
+    }
+    let bishops = pos.pieces[BISHOP] & ours;
+    let knights = pos.pieces[KNIGHT] & ours;
+    let (b, n) = (bishops.count_ones(), knights.count_ones());
+    if (b >= 1 && n >= 1) || n >= 3 {
+        return true;
+    }
+    const LIGHT: u64 = 0x55aa_55aa_55aa_55aa;
+    b >= 2 && bishops & LIGHT != 0 && bishops & !LIGHT != 0
+}
+
+/// How much of the tapered score to keep, in percent. Zero for dead or
+/// safely drawn endings, three quarters for drawish material, and less as
+/// the fifty-move clock runs down. Symmetric for both colours.
+pub fn scale_factor(pos: &Position) -> i32 {
+    if pos.insufficient_material() {
+        return 0;
+    }
+    let mut scale = 100;
+    let pawns = pos.pieces[PAWN];
+    if pawns == 0 {
+        if pos.pieces[ROOK] | pos.pieces[QUEEN] == 0 {
+            let minors = pos.pieces[KNIGHT] | pos.pieces[BISHOP];
+            let white = minors & pos.colours[WHITE];
+            let black = minors & pos.colours[BLACK];
+            let (wm, bm) = (white.count_ones(), black.count_ones());
+            // One minor piece each at most cannot force mate.
+            if wm <= 1 && bm <= 1 {
+                return 0;
+            }
+            // Two knights against a bare king cannot force mate either.
+            let two_knights = |side: usize| {
+                let ours = pos.colours[side];
+                let knights = pos.pieces[KNIGHT] & ours;
+                let bishops = pos.pieces[BISHOP] & ours;
+                knights.count_ones() == 2 && bishops == 0
+            };
+            if (wm == 2 && bm == 0 && two_knights(WHITE)) || (bm == 2 && wm == 0 && two_knights(BLACK)) {
+                return 0;
+            }
+        }
+    } else {
+        // Wrong-coloured bishop and a lone rook pawn, with the defending king
+        // already on the promotion square (and the attacker having no other
+        // pieces that could mate or cover the promotion square).
+        if pawns & (pawns - 1) == 0 {
+            for side in [WHITE, BLACK] {
+                let our_pawn = pos.pieces[PAWN] & pos.colours[side];
+                if our_pawn == 0 {
+                    continue;
+                }
+                let opp = side ^ 1;
+                if pos.colours[opp] & !pos.pieces[KING] != 0 {
+                    continue;
+                }
+                if (pos.pieces[KNIGHT] | pos.pieces[ROOK] | pos.pieces[QUEEN]) & pos.colours[side] != 0 {
+                    continue;
+                }
+                let bishops = pos.pieces[BISHOP] & pos.colours[side];
+                if bishops == 0 {
+                    continue;
+                }
+                let file = lsb(our_pawn) & 7;
+                if file != 0 && file != 7 {
+                    continue;
+                }
+                let promo = if side == WHITE { 56 + file } else { file };
+                if pos.king_square(opp) != promo {
+                    continue;
+                }
+                if bits(bishops).all(|b| square_colour(b) != square_colour(promo)) {
+                    return 0;
+                }
+            }
+        }
+        // Opposite-coloured bishops with no other pieces: hard to convert.
+        if pos.pieces[KNIGHT] | pos.pieces[QUEEN] == 0 {
+            if pos.pieces[ROOK] == 0 {
+                let white = pos.pieces[BISHOP] & pos.colours[WHITE];
+                let black = pos.pieces[BISHOP] & pos.colours[BLACK];
+                if white.count_ones() == 1
+                    && black.count_ones() == 1
+                    && square_colour(lsb(white)) != square_colour(lsb(black))
+                {
+                    scale = scale * 3 / 4;
+                }
+            } else if pos.pieces[BISHOP] == 0 {
+                // Rook endings with a single extra pawn are famously drawish.
+                let white = (pos.pieces[ROOK] & pos.colours[WHITE]).count_ones();
+                let black = (pos.pieces[ROOK] & pos.colours[BLACK]).count_ones();
+                if white == 1 && black == 1 {
+                    let wp = (pawns & pos.colours[WHITE]).count_ones() as i32;
+                    let bp = (pawns & pos.colours[BLACK]).count_ones() as i32;
+                    if (wp - bp).abs() == 1 {
+                        scale = scale * 3 / 4;
+                    }
+                }
+            }
+        }
+    }
+    // With the fifty-move clock past 40 moves, move a winning score towards
+    // zero so progress is made before the draw claim.
+    if pos.halfmove >= 80 {
+        let remaining = 100 - pos.halfmove.min(100) as i32;
+        scale = scale * remaining / 20;
+    }
+    scale
+}
+
 /// With a won ending and no pawns to push, what matters is driving the
-/// losing king to the edge and bringing the winning king up to it.
+/// losing king to the edge (or, with bishop and knight, to a corner the
+/// bishop controls) and bringing the winning king up to it.
 fn mop_up(pos: &Position, winner: usize) -> i32 {
     let (ours, theirs) = (pos.king_square(winner), pos.king_square(winner ^ 1));
     let (f, r) = ((theirs % 8) as i32, (theirs / 8) as i32);
-    let from_centre = (2 * f - 7).abs() / 2 + (2 * r - 7).abs() / 2;
     let apart = ((ours % 8) as i32 - f).abs() + ((ours / 8) as i32 - r).abs();
-    10 * from_centre + 4 * (14 - apart)
+    let lone = pos.colours[winner ^ 1] & !pos.pieces[KING] == 0;
+    let bishops = pos.pieces[BISHOP] & pos.colours[winner];
+    let knights = pos.pieces[KNIGHT] & pos.colours[winner];
+    let spread = if lone
+        && bishops.count_ones() == 1
+        && knights.count_ones() == 1
+        && (pos.pieces[ROOK] | pos.pieces[QUEEN]) & pos.colours[winner] == 0
+    {
+        // Bishop and knight mate: the losing king belongs in a corner of the
+        // bishop's own square colour.
+        let colour = square_colour(lsb(bishops));
+        let corners = if colour == 0 { [(0, 0), (7, 7)] } else { [(0, 7), (7, 0)] };
+        let corner_distance = corners.iter().map(|&(cf, cr)| (cf - f).abs() + (cr - r).abs()).min().unwrap_or(7);
+        10 * (7 - corner_distance)
+    } else {
+        let from_centre = (2 * f - 7).abs() / 2 + (2 * r - 7).abs() / 2;
+        10 * from_centre
+    };
+    spread + 4 * (14 - apart)
 }
 
 pub fn evaluate(pos: &Position) -> i32 {
+    if pos.insufficient_material() {
+        return 0;
+    }
     if let Some(score) = pos.network_eval() {
         return score;
     }
@@ -185,12 +345,15 @@ pub fn evaluate(pos: &Position) -> i32 {
         mg -= WEIGHTS[feature].0 * count;
         eg -= WEIGHTS[feature].1 * count;
     });
-    let phase = pos.phase.min(MAX_PHASE);
+    let phase = pos.phase.clamp(0, MAX_PHASE);
     let mut score = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
     if pos.pieces[PAWN] == 0 && score.abs() >= 300 {
         let winner = if score > 0 { WHITE } else { BLACK };
-        score += if winner == WHITE { mop_up(pos, winner) } else { -mop_up(pos, winner) };
+        if has_mating_material(pos, winner) {
+            score += if winner == WHITE { mop_up(pos, winner) } else { -mop_up(pos, winner) };
+        }
     }
+    score = score * scale_factor(pos) / 100;
     if pos.side == WHITE {
         score
     } else {

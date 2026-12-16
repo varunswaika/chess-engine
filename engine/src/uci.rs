@@ -25,12 +25,20 @@ pub struct Go {
     pub infinite: bool,
 }
 
+/// A whole number in a `go` command. Negative clocks count as no time left;
+/// positive values above `i64::MAX` are kept rather than read as absent.
+fn parse_number(token: &str) -> Option<u64> {
+    if let Some(digits) = token.strip_prefix('-') {
+        return digits.parse::<u128>().ok().map(|_| 0);
+    }
+    token.parse::<u64>().ok()
+}
+
 pub fn parse_go(tokens: &[&str]) -> Go {
     let mut go = Go { infinite: tokens.contains(&"infinite"), ..Go::default() };
     for pair in tokens.windows(2) {
-        // Clocks can be reported negative; treat that as nothing left.
-        let Ok(value) = pair[1].parse::<i64>() else { continue };
-        let value = Some(value.max(0) as u64);
+        let Some(value) = parse_number(pair[1]) else { continue };
+        let value = Some(value);
         match pair[0] {
             "depth" => go.depth = value,
             "nodes" => go.nodes = value,
@@ -46,27 +54,204 @@ pub fn parse_go(tokens: &[&str]) -> Go {
     go
 }
 
+/// Time kept back from the clock for scheduling, pipes and the GUI.
+const MOVE_OVERHEAD_MS: f64 = 30.0;
+/// Moves the remaining clock is spread over when `movestogo` is not given.
+const MOVES_LEFT: f64 = 25.0;
+/// Upper bound on the `movestogo` horizon.
+const MAX_MOVES_TO_GO: u64 = 50;
+/// Fraction of the increment treated as available on this move.
+const INCREMENT_SHARE: f64 = 0.75;
+/// Hard limit as a multiple of the soft target, and as a share of usable time.
+const HARD_SCALE: f64 = 3.0;
+const HARD_TIME_SHARE: f64 = 0.5;
+/// Keep the soft limit below the hard limit so a move can stop cleanly.
+const SOFT_OF_HARD: f64 = 0.9;
+
 /// Turns `go` parameters into limits for the search. With a clock, plan to
-/// spend an even share of the remaining time plus most of the increment.
-/// The soft limit is where the search stops deepening; the hard limit only
-/// catches an iteration that runs long, and never risks the flag.
+/// spend a share of the remaining time plus most of the increment, scaled
+/// down when behind on the clock. The soft limit is where the search stops
+/// deepening; the hard limit catches an iteration that runs long and keeps
+/// `MOVE_OVERHEAD_MS` in reserve so the clock is never flagged.
 pub fn search_limits(go: &Go, side: usize) -> Limits {
     let mut limits = Limits {
-        depth: go.depth.filter(|&d| d > 0).map(|d| d as i32),
-        nodes: go.nodes.filter(|&n| n > 0),
-        move_time: go.movetime.map(|t| t as f64),
+        depth: go.depth.map(|d| d.min(i32::MAX as u64) as i32),
+        nodes: go.nodes,
+        move_time: None,
         soft_time: None,
     };
-    let (clock, increment) = if side == WHITE { (go.wtime, go.winc) } else { (go.btime, go.binc) };
-    if let (Some(clock), false, None) = (clock, go.infinite, go.movetime) {
-        let clock = clock as f64;
-        let moves_left = go.movestogo.filter(|&m| m > 0).map_or(25.0, |m| m as f64 + 1.0);
-        let share = clock / moves_left + increment.unwrap_or(0) as f64 * 0.75;
-        let available = (clock - 10.0).max(1.0);
-        limits.soft_time = Some(share.min(available));
-        limits.move_time = Some((share * 3.0).min(available * 0.5).max(1.0));
+
+    if go.infinite {
+        return limits;
     }
+    if let Some(movetime) = go.movetime {
+        limits.move_time = Some((movetime as f64 - MOVE_OVERHEAD_MS).max(0.0));
+        return limits;
+    }
+
+    let (clock, increment, opponent) = if side == WHITE {
+        (go.wtime, go.winc.unwrap_or(0), go.btime)
+    } else {
+        (go.btime, go.binc.unwrap_or(0), go.wtime)
+    };
+    let Some(clock) = clock else { return limits };
+    let (clock, increment) = (clock as f64, increment as f64);
+    let movestogo = go.movestogo.filter(|&m| m > 0);
+    let moves_left = movestogo.map_or(MOVES_LEFT, |m| m.min(MAX_MOVES_TO_GO) as f64 + 1.0);
+    let mut share = clock / moves_left + increment * INCREMENT_SHARE;
+
+    // Behind on the clock, save time. Not at the last move of a time control,
+    // where the opponent's clock may already include the next cycle.
+    if let (Some(opponent), false) = (opponent, movestogo == Some(1)) {
+        let opponent = opponent as f64;
+        let advantage = (clock - opponent) / (1.0 + clock + opponent);
+        share *= 1.0 + 0.9 * advantage.min(0.0);
+    }
+
+    let available = (clock - MOVE_OVERHEAD_MS).max(0.0);
+    let hard = (share * HARD_SCALE).min(available * HARD_TIME_SHARE).max(0.0);
+    let soft = share.min(hard * SOFT_OF_HARD).min(available).max(0.0);
+    limits.soft_time = Some(soft);
+    limits.move_time = Some(hard);
     limits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitboard::{BLACK, WHITE};
+
+    fn limits(tokens: &[&str], side: usize) -> Limits {
+        search_limits(&parse_go(tokens), side)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn parse_go_reads_clocks_and_tolerates_odd_values() {
+        let go = parse_go(&[
+            "wtime",
+            "1000",
+            "btime",
+            "-50",
+            "winc",
+            "20",
+            "binc",
+            "-5",
+            "movestogo",
+            "3",
+            "depth",
+            "12",
+            "nodes",
+            "99",
+            "movetime",
+            "7",
+        ]);
+        assert_eq!((go.wtime, go.btime), (Some(1000), Some(0)));
+        assert_eq!((go.winc, go.binc), (Some(20), Some(0)));
+        assert_eq!(go.movestogo, Some(3));
+        assert_eq!(go.depth, Some(12));
+        assert_eq!(go.nodes, Some(99));
+        assert_eq!(go.movetime, Some(7));
+        assert!(!go.infinite);
+
+        assert_eq!(parse_go(&[]), Go::default());
+        assert!(parse_go(&["wtime", "10", "infinite"]).infinite);
+        assert!(parse_go(&["infinite"]).infinite);
+        assert_eq!(parse_go(&["wtime"]).wtime, None);
+        assert_eq!(parse_go(&["wtime", "abc"]).wtime, None);
+        assert_eq!(parse_go(&["foo", "5", "depth", "3"]).depth, Some(3));
+
+        let max = u64::MAX.to_string();
+        assert_eq!(parse_go(&["wtime", &max]).wtime, Some(u64::MAX));
+        assert_eq!(parse_go(&["wtime", "-999999999999999999999999999999"]).wtime, Some(0));
+    }
+
+    #[test]
+    fn search_limits_spreads_time_over_sudden_death_and_movestogo() {
+        let sudden = limits(&["wtime", "5000", "winc", "50"], WHITE);
+        assert!(close(sudden.soft_time.unwrap(), 237.5));
+        assert!(close(sudden.move_time.unwrap(), 712.5));
+        assert_eq!(sudden.depth, None);
+        assert_eq!(sudden.nodes, None);
+
+        let black = limits(&["wtime", "100", "btime", "5000", "binc", "50"], BLACK);
+        assert_eq!(black.soft_time, limits(&["btime", "5000", "binc", "50"], BLACK).soft_time);
+
+        let moves = limits(&["wtime", "5000", "winc", "50", "movestogo", "9"], WHITE);
+        assert!(close(moves.soft_time.unwrap(), 537.5));
+        assert!(close(moves.move_time.unwrap(), 1612.5));
+
+        let last = limits(&["wtime", "5000", "winc", "50", "movestogo", "1"], WHITE);
+        assert!(close(last.soft_time.unwrap(), 2236.5));
+        assert!(close(last.move_time.unwrap(), 2485.0));
+
+        let none = limits(&["wtime", "5000", "winc", "50", "movestogo", "0"], WHITE);
+        assert!(close(none.soft_time.unwrap(), sudden.soft_time.unwrap()));
+        assert!(close(none.move_time.unwrap(), sudden.move_time.unwrap()));
+    }
+
+    #[test]
+    fn search_limits_keeps_overhead_and_caps_increment_heavy_clocks() {
+        let low = limits(&["wtime", "100"], WHITE);
+        assert!(close(low.soft_time.unwrap(), 4.0));
+        assert!(close(low.move_time.unwrap(), 12.0));
+        assert!(low.move_time.unwrap() <= 100.0 - MOVE_OVERHEAD_MS);
+
+        for clock in ["0", "10", "30", "31", "50", "100", "1000"] {
+            let l = limits(&["wtime", clock, "winc", "5000"], WHITE);
+            let (soft, hard) = (l.soft_time.unwrap(), l.move_time.unwrap());
+            assert!(soft <= hard + 1e-9, "{clock}: {soft} > {hard}");
+            let clock = clock.parse::<f64>().unwrap();
+            assert!(hard <= ((clock - MOVE_OVERHEAD_MS).max(0.0)) * HARD_TIME_SHARE + 1e-9);
+        }
+        let tiny = limits(&["wtime", "20"], WHITE);
+        assert_eq!((tiny.soft_time, tiny.move_time), (Some(0.0), Some(0.0)));
+    }
+
+    #[test]
+    fn search_limits_saves_time_when_behind_on_the_clock() {
+        let equal = limits(&["wtime", "1000", "btime", "1000"], WHITE);
+        let behind = limits(&["wtime", "1000", "btime", "10000"], WHITE);
+        let ahead = limits(&["wtime", "1000", "btime", "100"], WHITE);
+        assert!(behind.soft_time.unwrap() < equal.soft_time.unwrap());
+        assert_eq!(ahead.soft_time, equal.soft_time);
+
+        // At the last move before a time control the opponent's clock may
+        // already include the next cycle, so no time-advantage scaling.
+        let last_equal = limits(&["wtime", "1000", "btime", "1000", "movestogo", "1"], WHITE);
+        let last_behind = limits(&["wtime", "1000", "btime", "10000", "movestogo", "1"], WHITE);
+        assert_eq!(last_behind.soft_time, last_equal.soft_time);
+    }
+
+    #[test]
+    fn search_limits_handles_movetime_infinite_depth_and_huge_numbers() {
+        let mt = limits(&["movetime", "1000", "wtime", "10"], WHITE);
+        assert_eq!(mt.move_time, Some(1000.0 - MOVE_OVERHEAD_MS));
+        assert_eq!(mt.soft_time, None);
+        assert_eq!(limits(&["movetime", "20"], WHITE).move_time, Some(0.0));
+        assert_eq!(limits(&["movetime", "0"], WHITE).move_time, Some(0.0));
+
+        let inf = limits(&["infinite", "wtime", "1000", "movetime", "100", "depth", "4"], WHITE);
+        assert_eq!((inf.soft_time, inf.move_time), (None, None));
+        assert_eq!(inf.depth, Some(4));
+
+        let max_depth = limits(&["depth", "18446744073709551615"], WHITE);
+        assert_eq!(max_depth.depth, Some(i32::MAX));
+        assert_eq!(limits(&["nodes", "0"], WHITE).nodes, Some(0));
+        assert_eq!(limits(&["nodes", "77"], WHITE).nodes, Some(77));
+        let empty = limits(&[], WHITE);
+        assert_eq!((empty.depth, empty.nodes, empty.soft_time, empty.move_time), (None, None, None, None));
+
+        let big = u64::MAX.to_string();
+        let huge = limits(&["wtime", &big, "btime", &big, "winc", &big, "binc", &big, "movestogo", &big], WHITE);
+        assert!(huge.soft_time.unwrap().is_finite());
+        assert!(huge.move_time.unwrap().is_finite());
+        assert!(huge.soft_time.unwrap() <= huge.move_time.unwrap());
+        assert!(huge.move_time.unwrap() > 0.0);
+    }
 }
 
 /// "position startpos moves e2e4" or "position fen <six fields> moves ...".
@@ -232,7 +417,9 @@ mod program {
                 "go" => {
                     let go = parse_go(&tokens[1..]);
                     let limits = search_limits(&go, pos.side);
-                    infinite = go.infinite;
+                    let bounded = limits.depth.is_some() || limits.nodes.is_some() || limits.move_time.is_some();
+                    let wait_for_stop = go.infinite || !bounded;
+                    infinite = wait_for_stop;
                     stop.store(false, Ordering::Relaxed);
                     searching.store(true, Ordering::Release);
                     let (searcher, stop, searching, mut pos) =
@@ -240,9 +427,9 @@ mod program {
                     worker = Some(thread::spawn(move || {
                         let mut searcher = searcher.lock().expect("searcher lock");
                         let outcome = searcher.search(&mut pos, &limits, &mut |info| println!("{}", format_info(info)));
-                        // "go infinite" may not answer until told to stop,
-                        // even if the search has nothing left to do.
-                        while go.infinite && !stop.load(Ordering::Relaxed) {
+                        // "go infinite" and a search with no limit may not answer
+                        // until told to stop, even if the search has nothing left to do.
+                        while wait_for_stop && !stop.load(Ordering::Relaxed) {
                             thread::sleep(Duration::from_millis(1));
                         }
                         drop(searcher);
