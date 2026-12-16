@@ -63,6 +63,42 @@ fn takes_a_hanging_queen() {
 }
 
 #[test]
+fn finds_mate_in_one_when_a_capture_is_tempting() {
+    // 1.Ra8# beats 1.Bxd5.
+    assert_eq!(best("6k1/5ppp/8/3n4/2B5/8/5PPP/R3K3 w - - 0 1", depth(4)), ("a1a8".into(), MATE - 1));
+    // 1.Qxf7# is also a capture.
+    let scholar = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 0 1";
+    assert_eq!(best(scholar, depth(4)), ("f3f7".into(), MATE - 1));
+}
+
+#[test]
+fn wins_material_in_capture_and_promotion_positions() {
+    let (m, score) = best("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", depth(6));
+    assert_eq!(m, "d2d5");
+    assert!(score > 500, "{score}");
+    let (m, score) = best("4k3/1P6/8/8/8/8/8/4K3 w - - 0 1", depth(6));
+    assert_eq!(m, "b7b8q");
+    assert!(score > 800, "{score}");
+}
+
+#[test]
+fn tactical_searches_always_return_a_legal_move() {
+    let positions = [
+        "4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "4k3/1P6/8/8/8/8/8/4K3 w - - 0 1",
+        "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 9",
+    ];
+    for fen in positions {
+        let mut pos = Position::from_fen(fen).unwrap();
+        let outcome = Searcher::new(4).search(&mut pos, &depth(6), &mut |_| {});
+        let m = outcome.best.unwrap();
+        assert!(chess::movegen::legal_moves(&pos).as_slice().contains(&m), "{fen}");
+    }
+}
+
+#[test]
 fn always_returns_a_legal_move_however_tight_the_limit() {
     let tight = [
         Limits { move_time: Some(0.0), ..Limits::default() },

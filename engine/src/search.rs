@@ -11,7 +11,7 @@ use crate::clock::now_ms;
 use crate::eval::evaluate;
 use crate::movegen::{generate, MoveList};
 use crate::position::{Move, Position};
-use crate::tt::{Table, EXACT, LOWER, UPPER};
+use crate::tt::{Entry, Table, EXACT, LOWER, UPPER};
 
 pub const MATE: i32 = 32000;
 pub const MAX_PLY: usize = 128;
@@ -22,6 +22,12 @@ const TT_MOVE_SCORE: i32 = 1 << 30;
 const CAPTURE_SCORE: i32 = 1 << 28;
 const KILLER_SCORE: i32 = 1 << 26;
 const HISTORY_MAX: i32 = 1 << 14;
+/// ProbCut: a capture probe must beat beta by this margin (- the improving
+/// bonus) in a search four plies shorter. Stockfish 16 uses 168 and 61.
+const PROBCUT_MIN_DEPTH: i32 = 4;
+const PROBCUT_REDUCTION: i32 = 4;
+const PROBCUT_MARGIN: i32 = 168;
+const PROBCUT_IMPROVING: i32 = 61;
 /// Correction history: entries per side, and the fixed-point scale and
 /// limit of each entry (a correction of at most 64 centipawns).
 const CORRECTION_SIZE: usize = 1 << 14;
@@ -403,6 +409,18 @@ impl Searcher {
                     return score;
                 }
             }
+            // ProbCut: a good capture that still beats beta with a margin
+            // in a shorter search probably beats beta at full depth too.
+            if depth >= PROBCUT_MIN_DEPTH {
+                if let Some(score) =
+                    self.probcut(pos, depth, beta, ply, entry, raw_eval, static_eval, improving, cut_node)
+                {
+                    return score;
+                }
+                if self.aborted {
+                    return 0;
+                }
+            }
         }
         // With no move from the table, ordering is poor and a full-depth
         // search is expensive: look a little less deep.
@@ -558,6 +576,75 @@ impl Searcher {
             *c = (*c * (256 - weight) + target * weight) / 256;
         }
         best
+    }
+
+    /// ProbCut: search captures and queen promotions with a null window
+    /// above beta, first in quiescence and then four plies shorter than
+    /// this node. A probe that holds returns a score mapped back into the
+    /// node's window; anything else is left to the normal search.
+    #[allow(clippy::too_many_arguments)]
+    fn probcut(
+        &mut self,
+        pos: &mut Position,
+        depth: i32,
+        beta: i32,
+        ply: usize,
+        entry: Option<Entry>,
+        raw_eval: i32,
+        static_eval: i32,
+        improving: bool,
+        cut_node: bool,
+    ) -> Option<i32> {
+        let margin = PROBCUT_MARGIN - PROBCUT_IMPROVING * improving as i32;
+        if beta.abs() >= MATE_BOUND - margin {
+            return None;
+        }
+        let threshold = beta + margin;
+        // A recent table result below the threshold says the probe will
+        // not cut.
+        if let Some(entry) = entry {
+            if entry.depth as i32 >= depth - 3 && (entry.score as i32) < threshold {
+                return None;
+            }
+        }
+        let probe_depth = depth - PROBCUT_REDUCTION;
+        let mut list = MoveList::new();
+        generate(pos, &mut list, true);
+        if list.is_empty() {
+            return None;
+        }
+        let mut scores = [0i32; 256];
+        let tt_move = entry.map_or(Move::NONE, |e| e.best);
+        self.score_moves(pos, &list, &mut scores, tt_move, ply);
+        // A probe should be able to gain the margin over the static
+        // evaluation by material alone.
+        let see_margin = threshold - static_eval;
+        for i in 0..list.len() {
+            let m = pick_next(list.as_mut_slice(), &mut scores, i);
+            // SEE does not model promotions; probe them like captures.
+            if m.promotion().is_none() && !pos.see_at_least(m, see_margin) {
+                continue;
+            }
+            pos.make(m);
+            let mut value = -self.quiesce(pos, -threshold, -threshold + 1, ply + 1);
+            if self.aborted {
+                pos.unmake(m);
+                return None;
+            }
+            if value >= threshold && probe_depth > 0 {
+                value = -self.negamax(pos, probe_depth, -threshold, -threshold + 1, ply + 1, true, !cut_node);
+            }
+            pos.unmake(m);
+            if self.aborted {
+                return None;
+            }
+            if value >= threshold && value < MATE_BOUND {
+                let score = value - margin;
+                self.tt.store(pos.hash, m, score, raw_eval, probe_depth + 1, LOWER);
+                return Some(score);
+            }
+        }
+        None
     }
 
     /// Plays out captures until the position is quiet, so the evaluation is
