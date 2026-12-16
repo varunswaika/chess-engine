@@ -43,9 +43,10 @@ cargo build --release --manifest-path engine/Cargo.toml
 engine/target/release/uci
 ```
 
-Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash`, `position`, `go` (`depth`,
-`nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`, `infinite`, `perft`), `stop`,
-`quit`.
+Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash`, `setoption name EvalFile`,
+`position`, `go` (`depth`, `nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`,
+`infinite`, `perft`), `stop`, `quit`. An optional CNN1/CNN2 network can be installed with
+`setoption name EvalFile value engine/nets/net-64.bin`; without one the hand-written evaluation is used.
 
 Counting positions and timing the search from the command line:
 
