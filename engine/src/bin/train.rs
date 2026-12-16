@@ -4,8 +4,11 @@
 //!         [--rate 0.001] [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]
 //!         [--valid 0.05] [--checkpoint FILE] [--schedule cosine] [--seed N]
 //!
-//! Each line is `FEN;score;result`. For each position the target is the
-//! side-to-move win chance `lambda * result + (1 - lambda) * sigmoid(score / scale)`;
+//! Files ending in `.bin` are read as 32-byte bulletformat records, which
+//! `datagen --binary` writes; other files are read as `FEN;score;result`
+//! lines (`score` White-relative, result White's). Both give the same sample:
+//! for each position the target is the side-to-move win chance
+//! `lambda * result + (1 - lambda) * sigmoid(score / scale)`;
 //! the loss is the squared error between that and `sigmoid(output)`. Weights
 //! train in f32 with Adam (beta1 0.9, beta2 0.999), cosine learning-rate decay,
 //! and clipping of the first layer to the range that fits the quantised
@@ -30,7 +33,7 @@
 //! - Adam: https://arxiv.org/abs/1412.6980
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -238,6 +241,101 @@ fn parse_line(line: &[u8], lambda: f32, scale: f32) -> Option<Sample> {
     let (score, result) = if side == WHITE { (score, result) } else { (-score, 1.0 - result) };
     let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale);
     Some(Sample { occupied, pieces, target, side: side as u8 })
+}
+
+/// One 32-byte bulletformat record, from the side to move's point of view:
+/// the board is already turned so the side to move is White, so the sample
+/// is stored with `side = WHITE` and the same 768 feature inputs.
+fn bullet_sample(record: &[u8; 32], lambda: f32, scale: f32) -> Option<Sample> {
+    let occupied = u64::from_le_bytes(record[0..8].try_into().ok()?);
+    if occupied.count_ones() > MAX_PIECES as u32 || record[26] > 2 {
+        return None;
+    }
+    let mut pieces = [0u8; 16];
+    for i in 0..occupied.count_ones() as usize {
+        let nibble = (record[8 + i / 2] >> (4 * (i % 2))) & 15;
+        let piece = (nibble & 7) as usize;
+        if piece >= 6 {
+            return None;
+        }
+        let colour = ((nibble >> 3) & 1) as usize;
+        pieces[i / 2] |= ((colour * 6 + piece) as u8) << (4 * (i % 2));
+    }
+    let score = i16::from_le_bytes([record[24], record[25]]) as f32;
+    let result = record[26] as f32 / 2.0;
+    let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale);
+    Some(Sample { occupied, pieces, target, side: WHITE as u8 })
+}
+
+fn is_binary(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".bin")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sample(
+    sample: Sample,
+    samples: &mut Vec<Sample>,
+    train_order: &mut Vec<u32>,
+    valid_indices: &mut Vec<u32>,
+    rng: &mut Rng,
+    valid: f32,
+    valid_threshold: f64,
+) {
+    let idx = samples.len();
+    if idx >= u32::MAX as usize {
+        panic!("too many positions");
+    }
+    samples.push(sample);
+    if valid > 0.0 && ((rng.next() >> 11) as f64) < valid_threshold {
+        valid_indices.push(idx as u32);
+    } else {
+        train_order.push(idx as u32);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_binary_file(
+    path: &str,
+    lambda: f32,
+    scale: f32,
+    valid: f32,
+    valid_threshold: f64,
+    rng: &mut Rng,
+    samples: &mut Vec<Sample>,
+    train_order: &mut Vec<u32>,
+    valid_indices: &mut Vec<u32>,
+    skipped: &mut usize,
+) {
+    let file = File::open(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut buffer = vec![0u8; 32 * 8192];
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let n = reader.read(&mut buffer[filled..]).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let whole = filled - filled % 32;
+        for record in buffer[..whole].as_chunks::<32>().0 {
+            if let Some(sample) = bullet_sample(record, lambda, scale) {
+                push_sample(sample, samples, train_order, valid_indices, rng, valid, valid_threshold);
+            } else {
+                *skipped += 1;
+            }
+        }
+        if filled % 32 != 0 {
+            *skipped += 1;
+        }
+        if filled < buffer.len() {
+            break;
+        }
+    }
 }
 
 #[inline(always)]
@@ -686,17 +784,36 @@ fn main() {
     let params = out_bias_at + 1;
 
     let mut rng = Rng::new(seed);
-    let total_bytes: u64 = files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
-    // datagen writes about 58 bytes per line.
-    let estimate = (total_bytes / 58) as usize;
+    let text_bytes: u64 =
+        files.iter().filter(|f| !is_binary(f)).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+    let binary_bytes: u64 =
+        files.iter().filter(|f| is_binary(f)).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+    // datagen writes about 58 bytes per text line and 32 per binary record.
+    let estimate = (text_bytes / 58 + binary_bytes / 32) as usize;
     let mut samples: Vec<Sample> = Vec::with_capacity(estimate + 1024);
     let mut train_order: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * (1.0 - valid as f64)) as usize);
     let mut valid_indices: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * valid as f64) as usize + 1);
     let valid_threshold = valid as f64 * (1u64 << 53) as f64;
     let scale_f = scale as f32;
-    let mut skipped = 0usize;
+    let mut skipped_lines = 0usize;
+    let mut skipped_records = 0usize;
 
     for file in &files {
+        if is_binary(file) {
+            read_binary_file(
+                file,
+                lambda,
+                scale_f,
+                valid,
+                valid_threshold,
+                &mut rng,
+                &mut samples,
+                &mut train_order,
+                &mut valid_indices,
+                &mut skipped_records,
+            );
+            continue;
+        }
         let reader =
             BufReader::with_capacity(1 << 20, File::open(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}")));
         let mut reader = reader;
@@ -707,26 +824,28 @@ fn main() {
                 Ok(0) => break,
                 Ok(_) => {
                     if let Some(sample) = parse_line(&line, lambda, scale_f) {
-                        let idx = samples.len();
-                        if idx >= u32::MAX as usize {
-                            panic!("too many positions");
-                        }
-                        samples.push(sample);
-                        if valid > 0.0 && ((rng.next() >> 11) as f64) < valid_threshold {
-                            valid_indices.push(idx as u32);
-                        } else {
-                            train_order.push(idx as u32);
-                        }
+                        push_sample(
+                            sample,
+                            &mut samples,
+                            &mut train_order,
+                            &mut valid_indices,
+                            &mut rng,
+                            valid,
+                            valid_threshold,
+                        );
                     } else if !line.iter().all(u8::is_ascii_whitespace) {
-                        skipped += 1;
+                        skipped_lines += 1;
                     }
                 }
                 Err(e) => panic!("cannot read {file}: {e}"),
             }
         }
     }
-    if skipped > 0 {
-        eprintln!("skipped {skipped} malformed lines");
+    if skipped_lines > 0 {
+        eprintln!("skipped {skipped_lines} malformed lines");
+    }
+    if skipped_records > 0 {
+        eprintln!("skipped {skipped_records} malformed records");
     }
     println!("{} positions, {} held out", samples.len(), valid_indices.len());
 
@@ -961,5 +1080,43 @@ mod tests {
                 assert_eq!(net.feature_weights.len(), INPUTS * 64);
             }
         }
+    }
+
+    #[test]
+    fn bullet_record_matches_text_features_and_target() {
+        let mut record = [0u8; 32];
+        let occ = (1u64 << 4) | (1u64 << 60);
+        record[0..8].copy_from_slice(&occ.to_le_bytes());
+        record[8] = 5 | (13 << 4); // our king on e1, their king on e8
+        record[24..26].copy_from_slice(&100i16.to_le_bytes());
+        record[26] = 2;
+        let sample = bullet_sample(&record, 0.5, 400.0).expect("valid record");
+        assert_eq!(sample.occupied, occ);
+        assert_eq!(sample.side as usize, WHITE);
+        let mut decoded = [[0u16; MAX_PIECES]; 2];
+        let n = active_features(&sample, &mut decoded);
+        assert_eq!(n, 2);
+        assert_eq!(&decoded[0][..2], &[5 * 64 + 4, 11 * 64 + 60]);
+        assert_eq!(&decoded[1][..2], &[11 * 64 + 60, 5 * 64 + 4]);
+        let target = 0.5 + 0.5 * sigmoid(100.0 / 400.0);
+        assert!((sample.target - target).abs() < 1e-6);
+        for line in
+            [b"4k3/8/8/8/8/8/8/4K3 w - - 0 1;100;1.0".as_slice(), b"4k3/8/8/8/8/8/8/4K3 b - - 0 1;-100;0.0".as_slice()]
+        {
+            let text = parse_line(line, 0.5, 400.0).expect("valid line");
+            assert!((text.target - sample.target).abs() < 1e-6);
+            let mut from_text = [[0u16; MAX_PIECES]; 2];
+            let m = active_features(&text, &mut from_text);
+            assert_eq!(m, n);
+            for p in 0..2 {
+                let mut a = decoded[p][..n].to_vec();
+                let mut b = from_text[p][..m].to_vec();
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b);
+            }
+        }
+        record[26] = 3;
+        assert!(bullet_sample(&record, 0.5, 400.0).is_none());
     }
 }
