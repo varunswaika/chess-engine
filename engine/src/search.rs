@@ -10,7 +10,7 @@ use crate::bitboard::*;
 use crate::clock::now_ms;
 use crate::eval::evaluate;
 use crate::movegen::{generate, MoveList};
-use crate::position::{Move, Position};
+use crate::position::{Move, Position, SEE_VALUE};
 use crate::tt::{Table, EXACT, LOWER, UPPER};
 
 pub const MATE: i32 = 32000;
@@ -27,6 +27,16 @@ const HISTORY_MAX: i32 = 1 << 14;
 const CORRECTION_SIZE: usize = 1 << 14;
 const CORRECTION_GRAIN: i32 = 256;
 const CORRECTION_MAX: i32 = 64 * CORRECTION_GRAIN;
+/// Delta-pruning margin in quiescence: a capture that cannot add this much
+/// over the static evaluation cannot raise alpha.
+const QS_DELTA_MARGIN: i32 = 200;
+/// No delta pruning in the late endgame, where material sacrifices can be
+/// about reaching a won endgame or a draw (Chess Programming Wiki).
+const QS_DELTA_MIN_PHASE: i32 = 4;
+/// SEE pruning slack in quiescence, per phase unit, capped at 72 centipawns
+/// (Stockfish uses 74 to 95 for captures).
+const QS_SEE_SLACK_PER_PHASE: i32 = 3;
+const QS_SEE_SLACK_MAX: i32 = 72;
 
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
@@ -223,6 +233,23 @@ impl Searcher {
         }
     }
 
+    /// A score for a drawn or rule-terminal position, or `None` to search on.
+    /// A position seen before on this line, or in the game, is scored as a
+    /// draw at once; waiting for the third occurrence would only make the
+    /// search see the same thing later. Checkmate on the hundredth half-move
+    /// still wins.
+    fn terminal_score(pos: &mut Position, ply: usize) -> Option<i32> {
+        if (pos.halfmove >= 4 && pos.repetitions() > 0) || pos.insufficient_material() {
+            return Some(0);
+        }
+        if pos.halfmove >= 100 {
+            let mut list = MoveList::new();
+            generate(pos, &mut list, false);
+            return Some(if pos.in_check() && list.is_empty() { -MATE + ply as i32 } else { 0 });
+        }
+        None
+    }
+
     fn check_limits(&mut self) {
         if self.can_abort
             && (self.nodes >= self.node_limit || self.stop.load(Ordering::Relaxed) || now_ms() >= self.deadline)
@@ -292,17 +319,8 @@ impl Searcher {
         self.pv_len[ply] = 0;
 
         if !root {
-            // A position seen before on this line, or in the game, is scored
-            // as a draw at once. Waiting for the third occurrence would only
-            // make the search see the same thing later.
-            if pos.repetitions() > 0 || pos.insufficient_material() {
-                return 0;
-            }
-            if pos.halfmove >= 100 {
-                // Checkmate on the hundredth half-move still wins.
-                let mut list = MoveList::new();
-                generate(pos, &mut list, false);
-                return if pos.in_check() && list.is_empty() { -MATE + ply as i32 } else { 0 };
+            if let Some(score) = Self::terminal_score(pos, ply) {
+                return score;
             }
             if ply >= MAX_PLY - 1 {
                 return evaluate(pos);
@@ -561,8 +579,9 @@ impl Searcher {
     }
 
     /// Plays out captures until the position is quiet, so the evaluation is
-    /// never taken in the middle of an exchange.
-    fn quiesce(&mut self, pos: &mut Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    /// never taken in the middle of an exchange. In check every legal evasion
+    /// is searched and there is no standing pat.
+    fn quiesce(&mut self, pos: &mut Position, mut alpha: i32, mut beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
         if self.nodes & 1023 == 0 {
             self.check_limits();
@@ -573,29 +592,60 @@ impl Searcher {
         if ply >= MAX_PLY - 1 {
             return evaluate(pos);
         }
+        if let Some(score) = Self::terminal_score(pos, ply) {
+            return score;
+        }
+        alpha = alpha.max(-MATE + ply as i32);
+        beta = beta.min(MATE - ply as i32 - 1);
+        if alpha >= beta {
+            return alpha;
+        }
 
-        // In check there is no "standing pat": every evasion must be tried.
         let in_check = pos.in_check();
         let mut best = -MATE + ply as i32;
+        let mut stand_pat = 0;
         if !in_check {
-            best = self.corrected(evaluate(pos), self.correction_index(pos));
+            stand_pat = self.corrected(evaluate(pos), self.correction_index(pos));
+            best = stand_pat;
             if best >= beta {
                 return best;
             }
             alpha = alpha.max(best);
+            // No single capture and promotion can bridge this gap.
+            let max_gain = SEE_VALUE[QUEEN] + SEE_VALUE[QUEEN] - SEE_VALUE[PAWN] + QS_DELTA_MARGIN;
+            if pos.phase > QS_DELTA_MIN_PHASE && stand_pat + max_gain < alpha {
+                return best;
+            }
         }
 
         let mut list = MoveList::new();
         generate(pos, &mut list, !in_check);
+        if !in_check && list.is_empty() && Self::stalemate(pos) {
+            return 0;
+        }
         let mut scores = [0i32; 256];
         self.score_moves(pos, &list, &mut scores, Move::NONE, ply);
+        let see_threshold = -(pos.phase.clamp(0, 24) * QS_SEE_SLACK_PER_PHASE).min(QS_SEE_SLACK_MAX);
+        let delta_enabled = !in_check && pos.phase > QS_DELTA_MIN_PHASE;
+        let previous_to = (ply > 0 && self.played[ply - 1] != NO_COUNTER).then(|| self.played[ply - 1] % 64);
         for i in 0..list.len() {
             let m = pick_next(list.as_mut_slice(), &mut scores, i);
-            // A capture that loses material will not rescue the position.
-            if !in_check && !pos.see_at_least(m, 0) {
-                continue;
+            if !in_check {
+                // A capture that cannot raise alpha even with its victim and
+                // a promotion bonus, or that loses material by SEE, is skipped.
+                let gain = Self::capture_gain(pos, m);
+                let recapture = previous_to == Some(m.to());
+                if delta_enabled && !recapture && stand_pat + QS_DELTA_MARGIN + gain <= alpha {
+                    continue;
+                }
+                if !pos.see_at_least(m, see_threshold) {
+                    continue;
+                }
             }
+            let side = pos.side;
+            let moved = pos.board[m.from()] as usize;
             pos.make(m);
+            self.played[ply] = (side * 6 + moved) * 64 + m.to();
             let score = -self.quiesce(pos, -beta, -alpha, ply + 1);
             pos.unmake(m);
             if self.aborted {
@@ -614,6 +664,34 @@ impl Searcher {
         best
     }
 
+    /// Material a capture (or queen promotion in the capture list) can gain
+    /// at most, in centipawns, before any recapture.
+    #[inline]
+    fn capture_gain(pos: &Position, m: Move) -> i32 {
+        let victim = if m.kind() == Move::EN_PASSANT { PAWN } else { pos.board[m.to()] as usize };
+        let mut gain = SEE_VALUE[victim];
+        if let Some(promoted) = m.promotion() {
+            gain += SEE_VALUE[promoted] - SEE_VALUE[PAWN];
+        }
+        gain
+    }
+
+    /// Stalemate test for quiet nodes with no capture and only king and pawns
+    /// left: the cheap cases where standing pat is not sound.
+    fn stalemate(pos: &Position) -> bool {
+        if pos.has_pieces(pos.side) {
+            return false;
+        }
+        let pawns = pos.pieces[PAWN] & pos.colours[pos.side];
+        let push = if pos.side == WHITE { pawns << 8 } else { pawns >> 8 };
+        if push & !pos.occupied() != 0 {
+            return false;
+        }
+        let mut moves = MoveList::new();
+        generate(pos, &mut moves, false);
+        moves.is_empty()
+    }
+
     /// Ordering: the table move, then captures that do not lose material by
     /// most valuable victim and least valuable attacker, the killer moves of
     /// this ply, the usual reply to the opponent's last move, quiet moves by
@@ -630,7 +708,8 @@ impl Searcher {
                 TT_MOVE_SCORE
             } else if !m.is_quiet() {
                 // An en passant victim is not on the target square.
-                let victim = if m.is_capture() { (pos.board[m.to()] as usize % 6) as i32 + 1 } else { 0 };
+                let captured = if m.kind() == Move::EN_PASSANT { PAWN } else { pos.board[m.to()] as usize };
+                let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
                 let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
                 if !pos.see_at_least(m, 0) {
                     gain - CAPTURE_SCORE
@@ -693,4 +772,31 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     moves.swap(i, best);
     scores.swap(i, best);
     moves[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiesce(fen: &str) -> i32 {
+        let mut pos = Position::from_fen(fen).expect("a valid FEN");
+        Searcher::new(1).quiesce(&mut pos, -MATE, MATE, 1)
+    }
+
+    #[test]
+    fn quiescence_scores_checkmate_and_draws_by_the_rules() {
+        assert_eq!(quiesce("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"), -MATE + 1);
+        assert_eq!(quiesce("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"), 0);
+        assert_eq!(quiesce("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), 0);
+        assert_eq!(quiesce("8/8/8/4k3/8/8/8/KR6 w - - 100 80"), 0);
+        // Checkmate on the hundredth half-move still wins.
+        assert_eq!(quiesce("7k/6Q1/6K1/8/8/8/8/8 b - - 100 80"), -MATE + 1);
+
+        let mut pos = Position::start();
+        for text in "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8".split_whitespace() {
+            let m = crate::notation::find_move(&pos, text).expect("a legal move");
+            pos.make(m);
+        }
+        assert_eq!(Searcher::new(1).quiesce(&mut pos, -MATE, MATE, 1), 0);
+    }
 }
