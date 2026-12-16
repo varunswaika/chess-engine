@@ -4,7 +4,7 @@
 //!
 //!   datagen --out FILE [--threads 4] [--seconds 60] [--nodes 5000] [--seed 1]
 //!           [--depth N] [--book FILE] [--min-ply N] [--max-score CP]
-//!           [--binary]
+//!           [--net FILE] [--binary]
 //!
 //! Each text line is `FEN;score;result`: the score is in centipawns from
 //! White's side, the result is 1, 0.5 or 0 for White. With `--binary` each
@@ -17,7 +17,9 @@
 //! to move is not in check and the move the search chose is not a capture or
 //! promotion, so the static evaluation of the position is a fair thing to
 //! compare with its outcome. `--min-ply` skips the first positions of each
-//! game and `--max-score` drops positions already far from level.
+//! game and `--max-score` drops positions already far from level. `--net`
+//! installs a CNN1/CNN2 network before workers start, so self-play moves and
+//! scores use the network instead of the hand-written evaluation.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -36,7 +38,7 @@ const WIN_PLIES: usize = 5;
 const MAX_PLIES: usize = 400;
 
 const USAGE: &str = "usage: datagen --out PREFIX [--threads 4] [--seconds 60] [--nodes 5000] [--seed 1]
-       [--depth N] [--book FILE] [--min-ply N] [--max-score CP] [--binary]";
+       [--depth N] [--book FILE] [--min-ply N] [--max-score CP] [--net FILE] [--binary]";
 
 /// A position as it is needed for output, without the search state.
 #[derive(Clone, Copy)]
@@ -546,6 +548,12 @@ impl<'a, W: Write> Generator<'a, W> {
     }
 }
 
+/// Reads a network file and installs it for the rest of the process.
+fn install_network(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read network {}: {e}", path.display()))?;
+    chess::nnue::install(&bytes).map_err(|e| format!("cannot use network {}: {e}", path.display()))
+}
+
 fn value(args: &[String], name: &str) -> Option<String> {
     for (i, arg) in args.iter().enumerate() {
         if arg == name {
@@ -604,6 +612,9 @@ fn main() {
             Some(path) => Some(Arc::new(Book::open(Path::new(&path))?)),
             None => None,
         };
+        if let Some(path) = value(&args, "--net") {
+            install_network(Path::new(&path))?;
+        }
         Ok((out, threads, seconds, seed, nodes, depth, min_ply, max_score, book))
     };
     let (out, threads, seconds, seed, nodes, depth, min_ply, max_score, book) = parse().unwrap_or_else(|e| fail(e));
@@ -740,5 +751,19 @@ mod tests {
         assert_eq!(first.1, second.1);
         let other = play_seed(54321);
         assert_ne!(first.1, other.1);
+    }
+
+    #[test]
+    fn network_file_errors_are_clear() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("datagen-missing-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let error = install_network(&missing).unwrap_err();
+        assert!(error.contains("cannot read network"), "{error}");
+        let bad = dir.join(format!("datagen-bad-{}.bin", std::process::id()));
+        std::fs::write(&bad, b"not a network").unwrap();
+        let error = install_network(&bad).unwrap_err();
+        assert!(error.contains("cannot use network"), "{error}");
+        std::fs::remove_file(bad).unwrap();
     }
 }
