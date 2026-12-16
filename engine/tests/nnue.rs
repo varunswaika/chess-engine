@@ -1,13 +1,14 @@
 //! The network's sums are updated move by move; they must always equal the
-//! sums of the same position set up from scratch.
+//! sums of the same position set up from scratch, at the supported widths.
 
-use chess::movegen::legal_moves;
+use std::sync::OnceLock;
+
+use chess::bitboard::{BLACK, KING, KNIGHT, PAWN, QUEEN, WHITE};
 use chess::nnue::{install, Network, HIDDEN, INPUTS};
+use chess::notation::find_move;
 use chess::position::Position;
 
-#[test]
-fn incremental_accumulator_matches_a_fresh_one() {
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+fn random_network(hidden: usize, mut seed: u64) -> Network {
     let mut random = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -15,21 +16,65 @@ fn incremental_accumulator_matches_a_fresh_one() {
         seed
     };
     let mut small = |limit: u64| (random() % (2 * limit + 1)) as i16 - limit as i16;
-    let network = Network {
-        feature_weights: (0..INPUTS * HIDDEN).map(|_| small(60)).collect(),
-        feature_bias: std::array::from_fn(|_| small(60)),
-        output_weights: std::array::from_fn(|_| small(60)),
+    let mut feature_bias = [0i16; HIDDEN];
+    feature_bias[..hidden].iter_mut().for_each(|b| *b = small(60));
+    let mut output_weights = [0i16; 2 * HIDDEN];
+    output_weights[..2 * hidden].iter_mut().for_each(|w| *w = small(60));
+    Network {
+        feature_weights: (0..INPUTS * hidden).map(|_| small(60)).collect(),
+        feature_bias,
+        output_weights,
         output_bias: 1234,
         scale: 400,
+    }
+}
+
+fn install_test_network() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let network = random_network(HIDDEN, 0x9e37_79b9_7f4a_7c15);
+        install(&network.to_bytes()).expect("the network round-trips through its file format");
+    });
+}
+
+fn check_line(fen: &str, moves: &[&str]) {
+    install_test_network();
+    let mut pos = Position::from_fen(fen).unwrap();
+    let mut played = Vec::new();
+    for &text in moves {
+        let m = find_move(&pos, text).unwrap_or_else(|| panic!("{text} should be legal in {}", pos.fen()));
+        pos.make(m);
+        played.push(m);
+        let fresh = Position::from_fen(&pos.fen()).unwrap();
+        assert_eq!(pos.accumulator(), fresh.accumulator(), "after {text} in {}", pos.fen());
+        assert_eq!(pos.network_eval(), fresh.network_eval(), "after {text} in {}", pos.fen());
+    }
+    while let Some(m) = played.pop() {
+        pos.unmake(m);
+        let fresh = Position::from_fen(&pos.fen()).unwrap();
+        assert_eq!(pos.accumulator(), fresh.accumulator(), "after unmaking in {}", pos.fen());
+        assert_eq!(pos.network_eval(), fresh.network_eval(), "after unmaking in {}", pos.fen());
+    }
+    assert_eq!(pos.fen(), fen);
+}
+
+#[test]
+fn incremental_accumulator_matches_a_fresh_one() {
+    install_test_network();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
     };
-    install(&network.to_bytes()).expect("the network round-trips through its file format");
 
     // Random games: castling, en passant and promotions all turn up.
     for _ in 0..40 {
         let mut pos = Position::start();
         let mut line = Vec::new();
         for _ in 0..120 {
-            let list = legal_moves(&pos);
+            let list = chess::movegen::legal_moves(&pos);
             if list.is_empty() {
                 break;
             }
@@ -37,11 +82,61 @@ fn incremental_accumulator_matches_a_fresh_one() {
             pos.make(m);
             line.push(m);
             let fresh = Position::from_fen(&pos.fen()).unwrap();
+            assert_eq!(pos.accumulator(), fresh.accumulator(), "after {}", pos.fen());
             assert_eq!(pos.network_eval(), fresh.network_eval(), "after {}", pos.fen());
         }
         while let Some(m) = line.pop() {
             pos.unmake(m);
         }
+        assert_eq!(pos.accumulator(), Position::start().accumulator());
         assert_eq!(pos.network_eval(), Position::start().network_eval());
+    }
+}
+
+#[test]
+fn incremental_accumulator_matches_fresh_sums_through_special_moves() {
+    let castle = "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1";
+    check_line(castle, &["e1g1", "e8g8"]);
+    check_line(castle, &["e1c1", "e8c8"]);
+    check_line("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", &["e5d6"]);
+    check_line("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", &["e4d3"]);
+    check_line("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", &["a7a8q"]);
+    check_line("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1", &["a7b8q"]);
+    check_line("4k3/8/8/8/8/8/p7/4K3 b - - 0 1", &["a2a1q"]);
+}
+
+#[test]
+fn networks_round_trip_at_each_width() {
+    for (hidden, seed) in [(64usize, 1u64), (HIDDEN, 2u64)] {
+        let network = random_network(hidden, seed);
+        let bytes = network.to_bytes();
+        let expected = 12 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
+        assert_eq!(bytes.len(), expected);
+        assert_eq!(&bytes[..4], b"CNN1");
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), hidden as i32);
+
+        let loaded = Network::from_bytes(&bytes).expect("the network loads back");
+        assert_eq!(loaded.hidden(), hidden);
+        assert_eq!(loaded.to_bytes(), bytes);
+
+        let mut incremental = network.empty();
+        let mut fresh = loaded.empty();
+        for (colour, piece, sq) in
+            [(WHITE, KING, 4), (BLACK, KING, 60), (WHITE, PAWN, 12), (BLACK, KNIGHT, 42), (WHITE, QUEEN, 59)]
+        {
+            network.add(&mut incremental, colour, piece, sq);
+            loaded.add(&mut fresh, colour, piece, sq);
+        }
+        network.remove(&mut incremental, WHITE, PAWN, 12);
+        loaded.remove(&mut fresh, WHITE, PAWN, 12);
+        assert_eq!(incremental, fresh);
+        for side in [WHITE, BLACK] {
+            assert_eq!(network.evaluate(&incremental, side), loaded.evaluate(&fresh, side));
+        }
+
+        let mut too_wide = bytes.clone();
+        too_wide[4..8].copy_from_slice(&((HIDDEN + 1) as i32).to_le_bytes());
+        assert!(Network::from_bytes(&too_wide).is_err());
+        assert!(Network::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     }
 }
