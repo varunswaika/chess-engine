@@ -89,3 +89,50 @@ fn mates_with_king_and_rook_against_king() {
     let end = status(&pos);
     assert_eq!((end.reason, end.result), (Some("checkmate"), Some("white")));
 }
+
+#[test]
+fn search_is_deterministic_and_clears_cleanly() {
+    let fens =
+        ["r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1"];
+    let limits = depth(6);
+    let run = |searcher: &mut Searcher, fen: &str| {
+        let mut pos = Position::from_fen(fen).unwrap();
+        let out = searcher.search(&mut pos, &limits, &mut |_| {});
+        let pv: Vec<String> = out.info.pv.iter().map(|&m| move_to_uci(m)).collect();
+        (move_to_uci(out.best.unwrap()), out.info.score, out.info.nodes, pv)
+    };
+    for fen in fens {
+        let first = run(&mut Searcher::new(4), fen);
+        let mut fresh = Searcher::new(4);
+        assert_eq!(run(&mut fresh, fen), first, "{fen}");
+        let mut reused = Searcher::new(4);
+        let _ = run(&mut reused, fen);
+        reused.clear();
+        assert_eq!(run(&mut reused, fen), first, "{fen}");
+    }
+}
+
+#[test]
+fn evades_checks_with_legal_moves() {
+    for fen in ["4k3/8/8/8/8/8/4r3/4K3 w - - 0 1", "4k3/8/8/8/8/8/2n5/4K3 w - - 0 1"] {
+        let mut pos = Position::from_fen(fen).unwrap();
+        assert!(pos.in_check(), "{fen}");
+        let out = Searcher::new(4).search(&mut pos, &depth(6), &mut |_| {});
+        let text = move_to_uci(out.best.unwrap());
+        assert!(chess::notation::find_move(&pos, &text).is_some(), "{fen}: {text}");
+        assert!(out.info.score > -MATE, "{fen}");
+    }
+}
+
+#[test]
+fn reports_mate_and_stalemate_when_there_is_no_legal_move() {
+    let mut mated = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+    let out = Searcher::new(4).search(&mut mated, &depth(4), &mut |_| {});
+    assert!(out.best.is_none());
+    assert_eq!(out.info.score, -MATE);
+
+    let mut stalemate = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+    let out = Searcher::new(4).search(&mut stalemate, &depth(4), &mut |_| {});
+    assert!(out.best.is_none());
+    assert_eq!(out.info.score, 0);
+}

@@ -17,6 +17,8 @@ pub const MATE: i32 = 32000;
 pub const MAX_PLY: usize = 128;
 /// Scores beyond this are "mate in n", not material.
 pub const MATE_BOUND: i32 = MATE - 2 * MAX_PLY as i32;
+/// Marks a ply with no static evaluation because it is in check or near the root.
+const NO_EVAL: i32 = MATE;
 
 const TT_MOVE_SCORE: i32 = 1 << 30;
 const CAPTURE_SCORE: i32 = 1 << 28;
@@ -73,6 +75,7 @@ pub struct Searcher {
     /// Continuation history: how often a quiet (piece, target) move caused a
     /// cutoff after a given (piece, target) move one ply back, then two.
     continuation: [Vec<i32>; 2],
+    /// Static evaluation at each ply; a check carries the last one forward.
     evals: [i32; MAX_PLY],
     pv: Vec<[Move; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
@@ -107,7 +110,7 @@ impl Searcher {
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
             continuation: [vec![0; PIECE_TO * PIECE_TO], vec![0; PIECE_TO * PIECE_TO]],
-            evals: [0; MAX_PLY],
+            evals: [NO_EVAL; MAX_PLY],
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             reductions,
@@ -132,6 +135,7 @@ impl Searcher {
         self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
         self.continuation.iter_mut().for_each(|c| c.fill(0));
+        self.evals.fill(NO_EVAL);
     }
 
     /// Finds the best move for the side to move. `on_info` is called after
@@ -144,6 +148,7 @@ impl Searcher {
         self.aborted = false;
         self.can_abort = false;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.evals.fill(NO_EVAL);
         self.history.iter_mut().for_each(|h| *h /= 2);
 
         let mut root = MoveList::new();
@@ -359,10 +364,9 @@ impl Searcher {
         };
         let correction_index = self.correction_index(pos);
         let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_index) };
-        self.evals[ply] = static_eval;
         // Is the position getting better for the side to move? If not,
         // late moves deserve less attention.
-        let improving = !in_check && ply >= 2 && static_eval > self.evals[ply - 2];
+        let improving = record_eval(&mut self.evals, ply, static_eval, in_check);
         // For pruning, a table score is a better guess than the evaluation
         // when its bound points the same way.
         let static_eval = match entry {
@@ -681,6 +685,20 @@ impl Searcher {
     }
 }
 
+/// Records this ply's static evaluation and returns whether the side to move
+/// has improved since its last evaluation out of check. A node in check
+/// carries the last evaluation of the same side forward, so a later comparison
+/// looks past any run of checks, not only one.
+#[inline]
+fn record_eval(evals: &mut [i32; MAX_PLY], ply: usize, eval: i32, in_check: bool) -> bool {
+    if in_check {
+        evals[ply] = if ply >= 2 { evals[ply - 2] } else { NO_EVAL };
+        return false;
+    }
+    evals[ply] = eval;
+    ply >= 2 && evals[ply - 2] != NO_EVAL && evals[ply] > evals[ply - 2]
+}
+
 /// Selection sort step: bring the best remaining move to position `i`.
 #[inline]
 fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
@@ -693,4 +711,43 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     moves.swap(i, best);
     scores.swap(i, best);
     moves[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn improving_compares_with_the_last_evaluation_out_of_check() {
+        let mut evals = [NO_EVAL; MAX_PLY];
+        assert!(!record_eval(&mut evals, 0, 20, false));
+        assert!(record_eval(&mut evals, 2, 40, false));
+        assert!(!record_eval(&mut evals, 2, 10, false));
+
+        // Two plies back was a check: compare with four plies back.
+        let mut evals = [NO_EVAL; MAX_PLY];
+        record_eval(&mut evals, 0, 30, false);
+        assert!(!record_eval(&mut evals, 2, 0, true));
+        assert_eq!(evals[2], 30);
+        assert!(record_eval(&mut evals, 4, 50, false));
+        assert!(!record_eval(&mut evals, 4, 20, false));
+
+        // Checks two and four plies back still look back to the last
+        // evaluation out of check.
+        let mut evals = [NO_EVAL; MAX_PLY];
+        record_eval(&mut evals, 0, 30, false);
+        record_eval(&mut evals, 2, 0, true);
+        record_eval(&mut evals, 4, 0, true);
+        assert!(record_eval(&mut evals, 6, 50, false));
+        assert!(!record_eval(&mut evals, 6, 20, false));
+
+        // Near the root a missing evaluation is not mistaken for improvement.
+        let mut evals = [NO_EVAL; MAX_PLY];
+        assert!(!record_eval(&mut evals, 0, 0, true));
+        assert_eq!(evals[0], NO_EVAL);
+        assert!(!record_eval(&mut evals, 2, 50, false));
+        assert!(!record_eval(&mut evals, 1, 0, true));
+        assert_eq!(evals[1], NO_EVAL);
+        assert!(!record_eval(&mut evals, 3, 50, false));
+    }
 }
