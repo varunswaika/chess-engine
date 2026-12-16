@@ -27,6 +27,11 @@ const HISTORY_MAX: i32 = 1 << 14;
 const CORRECTION_SIZE: usize = 1 << 14;
 const CORRECTION_GRAIN: i32 = 256;
 const CORRECTION_MAX: i32 = 64 * CORRECTION_GRAIN;
+/// Late move pruning move counts by depth, non-improving then improving:
+/// Ethereal's fitted 2.0767 + 0.3743 d^2 and 3.8733 + 0.7124 d^2.
+const LMP_COUNTS: [[i32; 9]; 2] = [[0, 2, 3, 5, 8, 11, 15, 20, 26], [0, 4, 6, 10, 15, 21, 29, 38, 49]];
+const LMP_MAX_DEPTH: i32 = 8;
+const SEE_MAX_DEPTH: i32 = 10;
 
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
@@ -80,6 +85,10 @@ pub struct Searcher {
     /// quiet moves use Ethereal's logarithmic table, captures a smaller one.
     reductions: Vec<i32>,
     noisy_reductions: Vec<i32>,
+    /// While nonzero, null move pruning is disabled below this ply for the
+    /// verification search, for side `null_min_side`.
+    null_min_ply: usize,
+    null_min_side: usize,
     nodes: u64,
     node_limit: u64,
     deadline: f64,
@@ -118,6 +127,8 @@ impl Searcher {
             pv_len: [0; MAX_PLY],
             reductions,
             noisy_reductions,
+            null_min_ply: 0,
+            null_min_side: 2,
             nodes: 0,
             node_limit: u64::MAX,
             deadline: f64::INFINITY,
@@ -150,6 +161,8 @@ impl Searcher {
         self.nodes = 0;
         self.aborted = false;
         self.can_abort = false;
+        self.null_min_ply = 0;
+        self.null_min_side = 2;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history.iter_mut().for_each(|h| *h /= 2);
 
@@ -437,12 +450,18 @@ impl Searcher {
         if !pv_node && !in_check {
             // Reverse futility: so far ahead that a shallow search cannot
             // be expected to bring the score back under beta.
-            if depth <= 7 && beta.abs() < MATE_BOUND && static_eval - 80 * (depth - improving as i32) >= beta {
-                return static_eval;
+            if depth <= 8 && beta.abs() < MATE_BOUND {
+                let margin = 80 * (depth - improving as i32).max(0);
+                if static_eval - margin >= beta {
+                    // Blend the score toward beta instead of returning the
+                    // full static evaluation (Stockfish).
+                    return (322 * static_eval + 702 * beta) / 1024;
+                }
             }
             // Null move: if passing the turn still leaves us at or above
             // beta, a real move will too. Unsafe in pawn endings (zugzwang).
-            if allow_null && depth >= 3 && static_eval >= beta && pos.has_pieces(pos.side) {
+            let null_allowed = allow_null && (ply >= self.null_min_ply || pos.side != self.null_min_side) && depth >= 3;
+            if null_allowed && static_eval >= beta && pos.has_pieces(pos.side) {
                 let reduction = 3 + depth / 4 + ((static_eval - beta) / 200).min(3);
                 pos.make_null();
                 self.played[ply] = NO_COUNTER;
@@ -452,14 +471,36 @@ impl Searcher {
                     return 0;
                 }
                 if score >= beta && score < MATE_BOUND {
-                    return score;
+                    if self.null_min_ply != 0 || depth < 14 {
+                        return score;
+                    }
+                    // Verification search at high depth (Stockfish): check the
+                    // cutoff again with null moves disabled near the root of
+                    // the verified subtree.
+                    let reduced_depth = (depth - 1 - reduction).max(0);
+                    self.null_min_ply = ply + (3 * reduced_depth as usize) / 4 + 1;
+                    self.null_min_side = pos.side;
+                    let verified = self.negamax(pos, reduced_depth, beta - 1, beta, ply, false, false);
+                    self.null_min_ply = 0;
+                    self.null_min_side = 2;
+                    if self.aborted {
+                        return 0;
+                    }
+                    if verified >= beta {
+                        return score;
+                    }
                 }
             }
         }
         // With no move from the table, ordering is poor and a full-depth
-        // search is expensive: look a little less deep.
-        if depth >= 4 && tt_move == Move::NONE && !in_check {
-            depth -= 1;
+        // search is expensive: look a little less deep. PV and cut nodes are
+        // reduced by two plies, as in Stockfish; other nodes keep one ply.
+        if tt_move == Move::NONE && !in_check {
+            if (pv_node && depth >= 3) || (cut_node && depth >= 8) {
+                depth -= 2;
+            } else if depth >= 4 {
+                depth -= 1;
+            }
         }
 
         let mut list = MoveList::new();
@@ -487,30 +528,50 @@ impl Searcher {
                 continue;
             }
 
-            if !root && depth <= 6 && best > -MATE_BOUND {
-                if quiet && !in_check {
+            let quiet_history = if quiet { self.quiet_score(pos, m, ply) } else { 0 };
+            let killer = quiet && scores[i] >= KILLER_SCORE - 1;
+
+            if !root && best > -MATE_BOUND && alpha.abs() < MATE_BOUND {
+                if quiet
+                    && !in_check
+                    && depth <= LMP_MAX_DEPTH
+                    && searched + 1 >= LMP_COUNTS[improving as usize][depth as usize]
+                {
                     // Late move pruning: after enough quiet moves have
-                    // failed at low depth, the rest will too.
-                    if searched >= (3 + depth * depth) / (2 - improving as i32) {
-                        skip_quiets = true;
-                        continue;
-                    }
-                    // Futility: too far below alpha for a quiet move to help.
-                    if static_eval + 120 + 90 * depth <= alpha {
+                    // failed, the rest will too (Ethereal's counts, depth 8).
+                    skip_quiets = true;
+                    continue;
+                }
+                if quiet && !in_check {
+                    // Futility at the predicted reduced depth (Stockfish).
+                    let lmr = self.late_move_reduction(
+                        depth,
+                        searched + 1,
+                        true,
+                        pv_node,
+                        cut_node,
+                        improving,
+                        quiet_history,
+                        killer,
+                        tt_capture,
+                        false,
+                    );
+                    let lmr_depth = (depth - 1 - lmr).max(0);
+                    if lmr_depth < 12 && static_eval + 112 + 138 * lmr_depth <= alpha {
                         skip_quiets = true;
                         continue;
                     }
                 }
-                // Moves that lose material on the spot.
-                let threshold = if quiet { -60 * depth } else { -30 * depth * depth };
-                if !pos.see_at_least(m, threshold) {
-                    continue;
+                if depth <= SEE_MAX_DEPTH {
+                    // Moves that lose material on the spot (Ethereal margins).
+                    let threshold = if quiet { -64 * depth } else { -20 * depth * depth };
+                    if !pos.see_at_least(m, threshold) {
+                        continue;
+                    }
                 }
             }
 
             let moved = pos.board[m.from()] as usize;
-            let quiet_history = if quiet { self.quiet_score(pos, m, ply) } else { 0 };
-            let killer = quiet && scores[i] >= KILLER_SCORE - 1;
             let bad_see = !quiet
                 && depth >= 2
                 && searched >= 1
@@ -797,5 +858,14 @@ mod tests {
         let noisy = s.late_move_reduction(8, 8, false, false, false, true, 0, false, false, false);
         let noisy_bad = s.late_move_reduction(8, 8, false, false, false, true, 0, false, false, true);
         assert!(noisy_bad > noisy);
+    }
+
+    #[test]
+    fn late_move_pruning_counts_grow_with_depth() {
+        for depth in 1..=LMP_MAX_DEPTH as usize {
+            assert!(LMP_COUNTS[0][depth] > LMP_COUNTS[0][depth - 1]);
+            assert!(LMP_COUNTS[1][depth] > LMP_COUNTS[1][depth - 1]);
+            assert!(LMP_COUNTS[1][depth] >= LMP_COUNTS[0][depth]);
+        }
     }
 }
