@@ -1,7 +1,7 @@
 //! A network file with 64 hidden units still loads and updates the
 //! accumulator incrementally.
 
-use chess::nnue::{install, Network, HIDDEN, INPUTS};
+use chess::nnue::{install, Mode, Network, HIDDEN, INPUTS};
 use chess::notation::find_move;
 use chess::position::Position;
 
@@ -25,6 +25,8 @@ fn a_64_unit_network_still_updates_incrementally() {
         output_weights,
         output_bias: 1234,
         scale: 400,
+        mode: Mode::Replace,
+        alpha_milli: 1000,
     };
     let bytes = network.to_bytes();
     assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 64);

@@ -3,19 +3,32 @@
 //!   train --data FILE [FILE ...] --out net.bin [--hidden 64] [--epochs 30]
 //!         [--rate 0.001] [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]
 //!         [--valid 0.05] [--checkpoint FILE] [--schedule cosine] [--seed N]
+//!         [--mode replace|residual|blend] [--alpha F] [--stride N] [--max-positions N]
 //!
 //! Files ending in `.bin` are read as 32-byte bulletformat records, which
 //! `datagen --binary` writes; other files are read as `FEN;score;result`
 //! lines (`score` White-relative, result White's). Both give the same sample:
 //! for each position the target is the side-to-move win chance
 //! `lambda * result + (1 - lambda) * sigmoid(score / scale)`;
-//! the loss is the squared error between that and `sigmoid(output)`. Weights
-//! train in f32 with Adam (beta1 0.9, beta2 0.999), cosine learning-rate decay,
-//! and clipping of the first layer to the range that fits the quantised
-//! accumulator. The quantised file is written with the header layout of
-//! `nnue.rs` (MAGIC, hidden width, scale, i16 weights, i32 output bias).
-//! `--hidden` supports 64, 128 and 256; inference must read the width from
-//! the header.
+//! the loss is the squared error between that and the predicted chance.
+//! `--stride N` keeps every Nth line or record and `--max-positions N` stops
+//! after N positions, for a bounded prototype run.
+//!
+//! With `--mode replace` (the default) the network predicts the full score
+//! as in `CNN1`. With `--mode residual` the hand-written evaluation is the
+//! prior and the network predicts the logit correction:
+//! `sigmoid(hand / scale + alpha * output)`. With `--mode blend` the network
+//! predicts the full score and the engine combines it with the hand-written
+//! evaluation at inference: `sigmoid(alpha * output + (1 - alpha) * hand /
+//! scale)`. Held-out loss is the Brier/squared error of the engine's combined
+//! score. Residual and blend networks are written in the `CRES` format of
+//! `nnue.rs`, with the mode and alpha in thousandths in the header.
+//!
+//! Weights train in f32 with Adam (beta1 0.9, beta2 0.999), cosine
+//! learning-rate decay, and clipping of the first layer to the range that
+//! fits the quantised accumulator. The quantised file uses the header layout
+//! of `nnue.rs`. `--hidden` supports 64, 128 and 256; inference must read
+//! the width from the header.
 //!
 //! Positions are packed into 32 bytes. Feature work is sparse: each side's
 //! hidden layer is the sum of one row per piece, and the backward pass adds
@@ -31,6 +44,11 @@
 //! - bullet docs: https://github.com/jw1912/bullet/tree/main/docs
 //! - bullet save/quantise docs: https://github.com/jw1912/bullet/blob/main/docs/4-saved-networks.md
 //! - Adam: https://arxiv.org/abs/1412.6980
+//! - He et al. (2016), residual learning: https://arxiv.org/abs/1512.03385
+//! - Krogh and Vedelsby (1995), ensemble ambiguity decomposition:
+//!   https://proceedings.neurips.cc/paper/1994/hash/b8c37e33defde51cf91e1e03e51657da-Abstract.html
+//! - Brier (1950), verification of probability forecasts:
+//!   https://doi.org/10.1175/1520-0493(1950)078%3C0001:VOFEIT%3E2.0.CO;2
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -41,11 +59,14 @@ use std::thread;
 use std::time::Instant;
 
 use chess::bitboard::{bit, BLACK, WHITE};
-use chess::nnue::{INPUTS, QA, QB};
+use chess::eval::hand_eval;
+use chess::nnue::{Mode, INPUTS, QA, QB};
+use chess::position::Position;
 
 const MAX_PIECES: usize = 32;
 const MAX_CHUNKS: usize = 256 / 8;
 const MAGIC: &[u8; 4] = b"CNN1";
+const HYBRID_MAGIC: &[u8; 4] = b"CRES";
 /// First-layer weights and bias stay inside this range so `32 * 1.98 * QA`
 /// fits in i16 and the quantised accumulator cannot overflow.
 const CLIP: f32 = 1.98;
@@ -267,6 +288,69 @@ fn bullet_sample(record: &[u8; 32], lambda: f32, scale: f32) -> Option<Sample> {
     Some(Sample { occupied, pieces, target, side: WHITE as u8 })
 }
 
+/// The board of a packed sample as a FEN, with just the fields the hand
+/// evaluation needs. For bullet records the board is already turned so the
+/// side to move is White; for text lines it is the original board and side.
+fn sample_fen(sample: &Sample) -> String {
+    let mut board = [0xFFu8; 64];
+    let mut occupied = sample.occupied;
+    let mut i = 0usize;
+    while occupied != 0 {
+        let sq = occupied.trailing_zeros() as usize;
+        occupied &= occupied - 1;
+        board[sq] = (sample.pieces[i / 2] >> (4 * (i % 2))) & 15;
+        i += 1;
+    }
+    let mut fen = String::with_capacity(96);
+    for rank in (0..8).rev() {
+        let mut empty = 0;
+        for file in 0..8 {
+            let code = board[rank * 8 + file];
+            if code == 0xFF {
+                empty += 1;
+                continue;
+            }
+            if empty > 0 {
+                fen.push((b'0' + empty) as char);
+                empty = 0;
+            }
+            let letter = b"pnbrqk"[(code % 6) as usize] as char;
+            fen.push(if code / 6 == 0 { letter.to_ascii_uppercase() } else { letter });
+        }
+        if empty > 0 {
+            fen.push((b'0' + empty) as char);
+        }
+        if rank > 0 {
+            fen.push('/');
+        }
+    }
+    fen.push_str(if sample.side as usize == WHITE { " w - - 0 1" } else { " b - - 0 1" });
+    fen
+}
+
+/// The hand-written evaluation of a packed sample, from the side to move's
+/// point of view.
+fn sample_hand(sample: &Sample) -> i32 {
+    let fen = sample_fen(sample);
+    let pos = Position::from_fen(&fen).unwrap_or_else(|e| panic!("bad position in dataset ({e}): {fen}"));
+    hand_eval(&pos)
+}
+
+fn hand_loss(hands: &[i32], samples: &[Sample], indices: &[u32], scale: f32) -> f64 {
+    if indices.is_empty() {
+        return f64::NAN;
+    }
+    let total: f64 = indices
+        .iter()
+        .map(|&idx| {
+            let p = sigmoid(hands[idx as usize] as f32 / scale);
+            let diff = (p - samples[idx as usize].target) as f64;
+            diff * diff
+        })
+        .sum();
+    total / indices.len() as f64
+}
+
 fn is_binary(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".bin")
 }
@@ -305,6 +389,9 @@ fn read_binary_file(
     train_order: &mut Vec<u32>,
     valid_indices: &mut Vec<u32>,
     skipped: &mut usize,
+    stride: usize,
+    seen: &mut u64,
+    max_positions: usize,
 ) {
     let file = File::open(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -323,6 +410,14 @@ fn read_binary_file(
         }
         let whole = filled - filled % 32;
         for record in buffer[..whole].as_chunks::<32>().0 {
+            if max_positions != 0 && samples.len() >= max_positions {
+                return;
+            }
+            let take = (*seen as usize).is_multiple_of(stride);
+            *seen += 1;
+            if !take {
+                continue;
+            }
             if let Some(sample) = bullet_sample(record, lambda, scale) {
                 push_sample(sample, samples, train_order, valid_indices, rng, valid, valid_threshold);
             } else {
@@ -361,11 +456,19 @@ fn active_features(sample: &Sample, features: &mut [[u16; MAX_PIECES]; 2]) -> us
     i
 }
 
+#[inline]
+fn hand_logit(hand_logits: &[f32], index: usize) -> f32 {
+    hand_logits.get(index).copied().unwrap_or(0.0)
+}
+
 /// Scalar fallback: the same sparse update and gradient as the AVX2 path.
+#[allow(clippy::too_many_arguments)]
 fn compute_chunk_scalar<const H: usize>(
     w: &[f32],
     samples: &[Sample],
     order: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
     start: usize,
     end: usize,
     grad: &mut [f32],
@@ -392,8 +495,8 @@ fn compute_chunk_scalar<const H: usize>(
                 out += hidden[p][h].clamp(0.0, 1.0) * output[h];
             }
         }
-        let p = sigmoid(out);
-        let d = 2.0 * (p - sample.target) * p * (1.0 - p);
+        let p = sigmoid(out * net_scale + hand_logit(hand_logits, order[k] as usize));
+        let d = 2.0 * (p - sample.target) * p * (1.0 - p) * net_scale;
         grad[out_bias_at] += d;
         let mut back = [0f32; H];
         for persp in 0..2 {
@@ -416,10 +519,13 @@ fn compute_chunk_scalar<const H: usize>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn compute_chunk_avx2<const H: usize>(
     w: &[f32],
     samples: &[Sample],
     order: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
     start: usize,
     end: usize,
     grad: &mut [f32],
@@ -468,8 +574,8 @@ unsafe fn compute_chunk_avx2<const H: usize>(
             out += _mm_cvtss_f32(sum);
         }
 
-        let p = sigmoid(out);
-        let d = 2.0 * (p - sample.target) * p * (1.0 - p);
+        let p = sigmoid(out * net_scale + hand_logit(hand_logits, order[k] as usize));
+        let d = 2.0 * (p - sample.target) * p * (1.0 - p) * net_scale;
         *gp.add(out_bias_at) += d;
         let dvec = _mm256_set1_ps(d);
         let mut back = [_mm256_setzero_ps(); MAX_CHUNKS];
@@ -501,11 +607,14 @@ unsafe fn compute_chunk_avx2<const H: usize>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn compute_chunk_for<const H: usize>(
     use_avx2: bool,
     w: &[f32],
     samples: &[Sample],
     order: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
     start: usize,
     end: usize,
     grad: &mut [f32],
@@ -515,12 +624,12 @@ fn compute_chunk_for<const H: usize>(
         // SAFETY: checked with is_x86_feature_detected at start-up; slices have
         // the offsets this function uses for H.
         unsafe {
-            compute_chunk_avx2::<H>(w, samples, order, start, end, grad);
+            compute_chunk_avx2::<H>(w, samples, order, hand_logits, net_scale, start, end, grad);
         }
         return;
     }
     let _ = use_avx2;
-    compute_chunk_scalar::<H>(w, samples, order, start, end, grad);
+    compute_chunk_scalar::<H>(w, samples, order, hand_logits, net_scale, start, end, grad);
 }
 
 #[inline]
@@ -531,6 +640,8 @@ fn compute_chunk(
     w: &[f32],
     samples: &[Sample],
     order: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
     start: usize,
     end: usize,
     grad: &mut [f32],
@@ -539,14 +650,21 @@ fn compute_chunk(
         return;
     }
     match hidden {
-        64 => compute_chunk_for::<64>(use_avx2, w, samples, order, start, end, grad),
-        128 => compute_chunk_for::<128>(use_avx2, w, samples, order, start, end, grad),
-        256 => compute_chunk_for::<256>(use_avx2, w, samples, order, start, end, grad),
+        64 => compute_chunk_for::<64>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
+        128 => compute_chunk_for::<128>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
+        256 => compute_chunk_for::<256>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
         _ => unreachable!("hidden width is checked by main"),
     }
 }
 
-fn eval_chunk_scalar<const H: usize>(w: &[f32], samples: &[Sample], indices: &[u32]) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk_scalar<const H: usize>(
+    w: &[f32],
+    samples: &[Sample],
+    indices: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
+) -> f64 {
     let bias_at = INPUTS * H;
     let out_at = bias_at + H;
     let out_bias_at = out_at + 2 * H;
@@ -570,7 +688,8 @@ fn eval_chunk_scalar<const H: usize>(w: &[f32], samples: &[Sample], indices: &[u
                 out += hidden[h].clamp(0.0, 1.0) * output[h];
             }
         }
-        let diff = (sigmoid(out) - sample.target) as f64;
+        let total = out * net_scale + hand_logit(hand_logits, idx as usize);
+        let diff = (sigmoid(total) - sample.target) as f64;
         loss += diff * diff;
     }
     loss
@@ -579,7 +698,14 @@ fn eval_chunk_scalar<const H: usize>(w: &[f32], samples: &[Sample], indices: &[u
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
-unsafe fn eval_chunk_avx2<const H: usize>(w: &[f32], samples: &[Sample], indices: &[u32]) -> f64 {
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_chunk_avx2<const H: usize>(
+    w: &[f32],
+    samples: &[Sample],
+    indices: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
+) -> f64 {
     use std::arch::x86_64::*;
 
     let chunks = H / 8;
@@ -620,34 +746,52 @@ unsafe fn eval_chunk_avx2<const H: usize>(w: &[f32], samples: &[Sample], indices
             sum = _mm_hadd_ps(sum, sum);
             out += _mm_cvtss_f32(sum);
         }
-        let diff = (sigmoid(out) - sample.target) as f64;
+        let total = out * net_scale + hand_logit(hand_logits, idx as usize);
+        let diff = (sigmoid(total) - sample.target) as f64;
         loss += diff * diff;
     }
     loss
 }
 
-fn eval_loss(use_avx2: bool, hidden: usize, w: &[f32], samples: &[Sample], indices: &[u32]) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn eval_loss(
+    use_avx2: bool,
+    hidden: usize,
+    w: &[f32],
+    samples: &[Sample],
+    indices: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
+) -> f64 {
     if indices.is_empty() {
         return f64::NAN;
     }
     let total = match hidden {
-        64 => eval_for::<64>(use_avx2, w, samples, indices),
-        128 => eval_for::<128>(use_avx2, w, samples, indices),
-        256 => eval_for::<256>(use_avx2, w, samples, indices),
+        64 => eval_for::<64>(use_avx2, w, samples, indices, hand_logits, net_scale),
+        128 => eval_for::<128>(use_avx2, w, samples, indices, hand_logits, net_scale),
+        256 => eval_for::<256>(use_avx2, w, samples, indices, hand_logits, net_scale),
         _ => unreachable!(),
     };
     total / indices.len() as f64
 }
 
 #[inline]
-fn eval_for<const H: usize>(use_avx2: bool, w: &[f32], samples: &[Sample], indices: &[u32]) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn eval_for<const H: usize>(
+    use_avx2: bool,
+    w: &[f32],
+    samples: &[Sample],
+    indices: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
+) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         // SAFETY: checked with is_x86_feature_detected at start-up.
-        return unsafe { eval_chunk_avx2::<H>(w, samples, indices) };
+        return unsafe { eval_chunk_avx2::<H>(w, samples, indices, hand_logits, net_scale) };
     }
     let _ = use_avx2;
-    eval_chunk_scalar::<H>(w, samples, indices)
+    eval_chunk_scalar::<H>(w, samples, indices, hand_logits, net_scale)
 }
 
 fn capped_indices(all: &[u32], cap: usize) -> Vec<u32> {
@@ -696,8 +840,9 @@ fn adam_step(
 }
 
 /// Writes the quantised network in the file format of `nnue.rs`, with the
-/// hidden width stored in the header.
-fn quantise(w: &[f32], hidden: usize, scale: i32) -> Vec<u8> {
+/// hidden width stored in the header. A plain replace network keeps the
+/// `CNN1` layout; residual and blend networks carry the `CRES` header.
+fn quantise(w: &[f32], hidden: usize, scale: i32, mode: Mode, alpha_milli: i32) -> Vec<u8> {
     let first = INPUTS * hidden;
     let bias = first;
     let out = bias + hidden;
@@ -705,11 +850,22 @@ fn quantise(w: &[f32], hidden: usize, scale: i32) -> Vec<u8> {
     let params = out_bias + 1;
     debug_assert_eq!(w.len(), params);
     let round = |x: f32, by: i32| (x * by as f32).round().clamp(-32767.0, 32767.0) as i16;
-    let expected = 12 + 2 * (first + hidden + 2 * hidden) + 4;
+    let plain = mode == Mode::Replace && alpha_milli == 1000;
+    let header = if plain { 12 } else { 20 };
+    let expected = header + 2 * (first + hidden + 2 * hidden) + 4;
     let mut bytes = Vec::with_capacity(expected);
-    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(if plain { MAGIC } else { HYBRID_MAGIC });
     bytes.extend_from_slice(&(hidden as i32).to_le_bytes());
     bytes.extend_from_slice(&scale.to_le_bytes());
+    if !plain {
+        let code: i32 = match mode {
+            Mode::Replace => 0,
+            Mode::Residual => 1,
+            Mode::Blend => 2,
+        };
+        bytes.extend_from_slice(&code.to_le_bytes());
+        bytes.extend_from_slice(&alpha_milli.to_le_bytes());
+    }
     for &x in &w[..first] {
         bytes.extend_from_slice(&round(x, QA).to_le_bytes());
     }
@@ -736,6 +892,7 @@ fn main() {
         eprintln!("usage: train --data FILE [FILE ...] --out net.bin [--hidden 64] [--epochs 30]");
         eprintln!("             [--rate 0.001] [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]");
         eprintln!("             [--valid 0.05] [--checkpoint FILE] [--schedule cosine|step] [--seed N]");
+        eprintln!("             [--mode replace|residual|blend] [--alpha F] [--stride N] [--max-positions N]");
         std::process::exit(2);
     };
     let hidden: usize = value("--hidden").and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -751,6 +908,28 @@ fn main() {
         std::process::exit(2);
     }
     let lambda: f32 = value("--lambda").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    let mode = match value("--mode").as_deref().unwrap_or("replace") {
+        "replace" => Mode::Replace,
+        "residual" => Mode::Residual,
+        "blend" => Mode::Blend,
+        other => {
+            eprintln!("--mode must be replace, residual or blend, not {other}");
+            std::process::exit(2);
+        }
+    };
+    let default_alpha = if mode == Mode::Blend { 0.5 } else { 1.0 };
+    let alpha: f32 = value("--alpha").and_then(|v| v.parse().ok()).unwrap_or(default_alpha);
+    if !(0.0..=1.0).contains(&alpha) {
+        eprintln!("--alpha must be in [0, 1]");
+        std::process::exit(2);
+    }
+    let alpha_milli = if mode == Mode::Replace { 1000 } else { (alpha * 1000.0).round() as i32 };
+    let stride: usize = value("--stride").and_then(|v| v.parse().ok()).unwrap_or(1);
+    if stride == 0 {
+        eprintln!("--stride must be at least 1");
+        std::process::exit(2);
+    }
+    let max_positions: usize = value("--max-positions").and_then(|v| v.parse().ok()).unwrap_or(0);
     let threads: usize = value("--threads").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 64);
     let batch: usize = value("--batch").and_then(|v| v.parse().ok()).unwrap_or(4096).max(1);
     let valid: f32 = value("--valid").and_then(|v| v.parse().ok()).unwrap_or(0.05);
@@ -789,7 +968,13 @@ fn main() {
     let binary_bytes: u64 =
         files.iter().filter(|f| is_binary(f)).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
     // datagen writes about 58 bytes per text line and 32 per binary record.
-    let estimate = (text_bytes / 58 + binary_bytes / 32) as usize;
+    let mut estimate = (text_bytes / 58 + binary_bytes / 32) as usize;
+    if stride > 1 {
+        estimate = estimate / stride + 1;
+    }
+    if max_positions != 0 {
+        estimate = estimate.min(max_positions);
+    }
     let mut samples: Vec<Sample> = Vec::with_capacity(estimate + 1024);
     let mut train_order: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * (1.0 - valid as f64)) as usize);
     let mut valid_indices: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * valid as f64) as usize + 1);
@@ -797,8 +982,12 @@ fn main() {
     let scale_f = scale as f32;
     let mut skipped_lines = 0usize;
     let mut skipped_records = 0usize;
+    let mut seen = 0u64;
 
     for file in &files {
+        if max_positions != 0 && samples.len() >= max_positions {
+            break;
+        }
         if is_binary(file) {
             read_binary_file(
                 file,
@@ -811,6 +1000,9 @@ fn main() {
                 &mut train_order,
                 &mut valid_indices,
                 &mut skipped_records,
+                stride,
+                &mut seen,
+                max_positions,
             );
             continue;
         }
@@ -819,10 +1011,18 @@ fn main() {
         let mut reader = reader;
         let mut line = Vec::with_capacity(256);
         loop {
+            if max_positions != 0 && samples.len() >= max_positions {
+                break;
+            }
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {
+                    let take = (seen as usize).is_multiple_of(stride);
+                    seen += 1;
+                    if !take {
+                        continue;
+                    }
                     if let Some(sample) = parse_line(&line, lambda, scale_f) {
                         push_sample(
                             sample,
@@ -848,6 +1048,36 @@ fn main() {
         eprintln!("skipped {skipped_records} malformed records");
     }
     println!("{} positions, {} held out", samples.len(), valid_indices.len());
+
+    // Residual networks learn from `hand/scale` as a fixed added logit;
+    // blend networks train on the full score and are scored held-out with
+    // the engine's blend of the two.
+    let mut hand_logits: Vec<f32> = Vec::new();
+    let mut blend_logits: Vec<f32> = Vec::new();
+    let (train_net_scale, eval_net_scale) = match mode {
+        Mode::Replace => (1.0, 1.0),
+        Mode::Residual | Mode::Blend => {
+            let hands: Vec<i32> = samples.iter().map(sample_hand).collect();
+            if !valid_indices.is_empty() {
+                let valid_eval = capped_indices(&valid_indices, EVAL_CAP);
+                println!("hand baseline held out {:.6}", hand_loss(&hands, &samples, &valid_eval, scale_f));
+            }
+            let alpha = alpha_milli as f32 / 1000.0;
+            if mode == Mode::Residual {
+                hand_logits = hands.iter().map(|&h| h as f32 / scale_f).collect();
+                (alpha, alpha)
+            } else {
+                blend_logits = hands.iter().map(|&h| h as f32 / scale_f * (1.0 - alpha)).collect();
+                (1.0, alpha)
+            }
+        }
+    };
+    let train_hand_logits: &[f32] = if mode == Mode::Residual { &hand_logits } else { &[] };
+    let eval_hand_logits: &[f32] = match mode {
+        Mode::Residual => &hand_logits,
+        Mode::Blend => &blend_logits,
+        Mode::Replace => &[],
+    };
 
     let mut weights = AlignedF32::zeros(params);
     {
@@ -886,7 +1116,18 @@ fn main() {
                 let Ok(Task { weights, order, start, end, mut grad }) = received else {
                     break;
                 };
-                compute_chunk(use_avx2, hidden, &weights, samples, &order, start, end, &mut grad);
+                compute_chunk(
+                    use_avx2,
+                    hidden,
+                    &weights,
+                    samples,
+                    &order,
+                    train_hand_logits,
+                    train_net_scale,
+                    start,
+                    end,
+                    &mut grad,
+                );
                 drop(weights);
                 drop(order);
                 if result_tx.send(grad).is_err() {
@@ -924,7 +1165,18 @@ fn main() {
                     sent += 1;
                 }
                 let main_end = (start + per).min(end);
-                compute_chunk(use_avx2, hidden, &weights, &samples, &order, start, main_end, &mut main_grad);
+                compute_chunk(
+                    use_avx2,
+                    hidden,
+                    &weights,
+                    &samples,
+                    &order,
+                    train_hand_logits,
+                    train_net_scale,
+                    start,
+                    main_end,
+                    &mut main_grad,
+                );
                 for _ in 0..sent {
                     let mut grad = result_rx.recv().expect("training worker result");
                     for (total, piece) in main_grad.as_mut_slice().iter_mut().zip(grad.as_slice()) {
@@ -963,13 +1215,13 @@ fn main() {
             let w = weights.as_slice();
             let train_eval = capped_indices(order.as_slice(), EVAL_CAP);
             let valid_eval = capped_indices(&valid_indices, EVAL_CAP);
-            let train_loss = eval_loss(use_avx2, hidden, w, &samples, &train_eval);
-            let held_loss = eval_loss(use_avx2, hidden, w, &samples, &valid_eval);
+            let train_loss = eval_loss(use_avx2, hidden, w, &samples, &train_eval, eval_hand_logits, eval_net_scale);
+            let held_loss = eval_loss(use_avx2, hidden, w, &samples, &valid_eval, eval_hand_logits, eval_net_scale);
             println!("epoch {epoch}: train {train_loss:.6}, held out {held_loss:.6} ({throughput:.0} samples/s)");
             if let Some(path) = &checkpoint {
                 if !held_loss.is_finite() || held_loss < best {
                     best = held_loss;
-                    let bytes = quantise(w, hidden, scale);
+                    let bytes = quantise(w, hidden, scale, mode, alpha_milli);
                     fs::write(path, bytes).unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
                     println!("checkpoint {path} (epoch {epoch})");
                 }
@@ -978,7 +1230,7 @@ fn main() {
         drop(task_tx);
     });
 
-    let network = quantise(weights.as_slice(), hidden, scale);
+    let network = quantise(weights.as_slice(), hidden, scale, mode, alpha_milli);
     fs::write(&out, network).unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
     println!("wrote {out}");
 }
@@ -1032,6 +1284,7 @@ mod tests {
         ];
         let samples: Vec<Sample> = lines.iter().map(|l| parse_line(l, 0.5, 400.0).unwrap()).collect();
         let indices = [0u32, 1];
+        let hand_cases = [(vec![], 1.0f32), (vec![0.25, -0.1], 0.75)];
         for hidden in [64, 128, 256] {
             let params = INPUTS * hidden + hidden + 2 * hidden + 1;
             let mut rng = Rng::new(0x1234_5678_9abc_def1);
@@ -1039,28 +1292,49 @@ mod tests {
             for x in w.as_mut_slice() {
                 *x = rng.uniform() * 0.4;
             }
-            let mut scalar_grad = vec![0f32; params];
-            // Use an aligned buffer for the AVX2 gradient path.
-            let mut avx_aligned = AlignedF32::zeros(params);
-            macro_rules! check {
-                ($h:literal) => {{
-                    compute_chunk_scalar::<$h>(&w, &samples, &indices, 0, 2, &mut scalar_grad);
-                    unsafe {
-                        compute_chunk_avx2::<$h>(&w, &samples, &indices, 0, 2, avx_aligned.as_mut_slice());
-                    }
-                    for (a, b) in scalar_grad.iter().zip(avx_aligned.as_slice()) {
-                        assert!((a - b).abs() < 2e-4, "H=$h grad {a} vs {b}");
-                    }
-                    let scalar_loss = eval_chunk_scalar::<$h>(&w, &samples, &indices);
-                    let avx_loss = unsafe { eval_chunk_avx2::<$h>(&w, &samples, &indices) };
-                    assert!((scalar_loss - avx_loss).abs() < 2e-5, "H=$h loss");
-                }};
-            }
-            match hidden {
-                64 => check!(64),
-                128 => check!(128),
-                256 => check!(256),
-                _ => unreachable!(),
+            for (hand_logits, net_scale) in &hand_cases {
+                let mut scalar_grad = vec![0f32; params];
+                // Use an aligned buffer for the AVX2 gradient path.
+                let mut avx_aligned = AlignedF32::zeros(params);
+                macro_rules! check {
+                    ($h:literal) => {{
+                        compute_chunk_scalar::<$h>(
+                            &w,
+                            &samples,
+                            &indices,
+                            hand_logits,
+                            *net_scale,
+                            0,
+                            2,
+                            &mut scalar_grad,
+                        );
+                        unsafe {
+                            compute_chunk_avx2::<$h>(
+                                &w,
+                                &samples,
+                                &indices,
+                                hand_logits,
+                                *net_scale,
+                                0,
+                                2,
+                                avx_aligned.as_mut_slice(),
+                            );
+                        }
+                        for (a, b) in scalar_grad.iter().zip(avx_aligned.as_slice()) {
+                            assert!((a - b).abs() < 2e-4, "H=$h grad {a} vs {b}");
+                        }
+                        let scalar_loss = eval_chunk_scalar::<$h>(&w, &samples, &indices, hand_logits, *net_scale);
+                        let avx_loss =
+                            unsafe { eval_chunk_avx2::<$h>(&w, &samples, &indices, hand_logits, *net_scale) };
+                        assert!((scalar_loss - avx_loss).abs() < 2e-5, "H=$h loss");
+                    }};
+                }
+                match hidden {
+                    64 => check!(64),
+                    128 => check!(128),
+                    256 => check!(256),
+                    _ => unreachable!(),
+                }
             }
         }
     }
@@ -1069,7 +1343,7 @@ mod tests {
     fn quantise_has_dynamic_header_and_size() {
         for hidden in [64, 128, 256] {
             let params = INPUTS * hidden + hidden + 2 * hidden + 1;
-            let bytes = quantise(&vec![0.0; params], hidden, 400);
+            let bytes = quantise(&vec![0.0; params], hidden, 400, Mode::Replace, 1000);
             let expected = 12 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
             assert_eq!(bytes.len(), expected);
             assert_eq!(&bytes[..4], b"CNN1");
@@ -1080,6 +1354,116 @@ mod tests {
                 assert_eq!(net.feature_weights.len(), INPUTS * 64);
             }
         }
+    }
+
+    #[test]
+    fn quantise_writes_hybrid_headers() {
+        for (mode, code) in [(Mode::Residual, 1i32), (Mode::Blend, 2i32)] {
+            let hidden = 64;
+            let params = INPUTS * hidden + hidden + 2 * hidden + 1;
+            let bytes = quantise(&vec![0.0; params], hidden, 400, mode, 600);
+            let expected = 20 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
+            assert_eq!(bytes.len(), expected);
+            assert_eq!(&bytes[..4], b"CRES");
+            assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), hidden as i32);
+            assert_eq!(i32::from_le_bytes(bytes[12..16].try_into().unwrap()), code);
+            assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 600);
+            let net = Network::from_bytes(&bytes).expect("engine reads the hybrid network");
+            assert_eq!(net.mode, mode);
+            assert_eq!(net.alpha_milli, 600);
+            assert_eq!(net.to_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn quantised_inference_matches_training_prediction() {
+        let hidden = 64usize;
+        let fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+        let sample = parse_line(format!("{fen};60;1.0").as_bytes(), 0.5, 400.0).unwrap();
+        let hand = hand_eval(&Position::from_fen(fen).unwrap());
+        let params = INPUTS * hidden + hidden + 2 * hidden + 1;
+        let mut rng = Rng::new(0x2545_f491_4f6c_dd1d);
+        let mut w = AlignedF32::zeros(params);
+        for x in w.as_mut_slice() {
+            *x = rng.uniform() * 0.2;
+        }
+        let bias_at = INPUTS * hidden;
+        let out_at = bias_at + hidden;
+        let out_bias_at = out_at + 2 * hidden;
+        let mut features = [[0u16; MAX_PIECES]; 2];
+        let n = active_features(&sample, &mut features);
+        let mut out = w[out_bias_at];
+        for p in 0..2 {
+            let mut layer = [0f32; 64];
+            layer.copy_from_slice(&w[bias_at..bias_at + hidden]);
+            for &f in &features[p][..n] {
+                let row = &w[f as usize * hidden..(f as usize + 1) * hidden];
+                for h in 0..hidden {
+                    layer[h] += row[h];
+                }
+            }
+            let output = &w[out_at + p * hidden..out_at + (p + 1) * hidden];
+            for h in 0..hidden {
+                out += layer[h].clamp(0.0, 1.0) * output[h];
+            }
+        }
+
+        let scale = 400;
+        for (mode, alpha_milli) in
+            [(Mode::Replace, 1000), (Mode::Residual, 1000), (Mode::Residual, 600), (Mode::Blend, 500)]
+        {
+            let bytes = quantise(w.as_slice(), hidden, scale, mode, alpha_milli);
+            let net = Network::from_bytes(&bytes).unwrap();
+            let mut accumulator = net.empty();
+            let mut occupied = sample.occupied;
+            let mut i = 0usize;
+            while occupied != 0 {
+                let sq = occupied.trailing_zeros() as usize;
+                occupied &= occupied - 1;
+                let code = (sample.pieces[i / 2] >> (4 * (i % 2))) & 15;
+                net.add(&mut accumulator, (code / 6) as usize, (code % 6) as usize, sq);
+                i += 1;
+            }
+            let net_cp = net.evaluate(&accumulator, sample.side as usize);
+            let engine_cp = net.combine(net_cp, hand);
+            let alpha = alpha_milli as f32 / 1000.0;
+            let trainer_logit = match mode {
+                Mode::Replace => out,
+                Mode::Residual => hand as f32 / scale as f32 + alpha * out,
+                Mode::Blend => alpha * out + (1.0 - alpha) * hand as f32 / scale as f32,
+            };
+            let trainer_p = sigmoid(trainer_logit);
+            let engine_p = sigmoid(engine_cp as f32 / scale as f32);
+            let cp_diff = (trainer_logit * scale as f32 - engine_cp as f32).abs();
+            assert!(
+                (trainer_p - engine_p).abs() < 0.02 && cp_diff < 30.0,
+                "{mode:?} alpha {alpha_milli}: trainer {trainer_p:.5} engine {engine_p:.5}, cp gap {cp_diff:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_hand_matches_position_eval() {
+        for (fen, line) in [
+            (
+                "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+                "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3;35;0.5",
+            ),
+            (
+                "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3",
+                "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3;35;0.5",
+            ),
+        ] {
+            let sample = parse_line(line.as_bytes(), 0.5, 400.0).unwrap();
+            assert_eq!(sample_hand(&sample), hand_eval(&Position::from_fen(fen).unwrap()));
+        }
+        let mut record = [0u8; 32];
+        let occ = (1u64 << 4) | (1u64 << 60) | (1u64 << 28) | (1u64 << 36);
+        record[0..8].copy_from_slice(&occ.to_le_bytes());
+        record[8] = 5; // white king e1, white pawn e4
+        record[9] = 8 | (13 << 4); // black pawn e5, black king e8 in the turned board
+        let sample = bullet_sample(&record, 0.5, 400.0).unwrap();
+        assert_eq!(sample_hand(&sample), hand_eval(&Position::from_fen("4k3/8/8/4p3/4P3/8/8/4K3 w - - 0 1").unwrap()));
     }
 
     #[test]

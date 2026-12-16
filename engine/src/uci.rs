@@ -547,7 +547,26 @@ mod program {
     pub fn command_line(args: &[String]) -> bool {
         match args.first().map(String::as_str) {
             Some("bench") => {
-                let depth = args.get(1).and_then(|d| d.parse().ok()).unwrap_or(10);
+                let mut depth = 10;
+                let mut eval_file = None;
+                let mut rest = args[1..].iter();
+                while let Some(arg) = rest.next() {
+                    if arg == "--eval" {
+                        eval_file = rest.next().map(String::as_str);
+                    } else if let Ok(parsed) = arg.parse() {
+                        depth = parsed;
+                    }
+                }
+                if let Some(path) = eval_file {
+                    match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| crate::nnue::install(&bytes))
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("cannot use network {path}: {error}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
                 let (nodes, time) = bench(&mut Searcher::new(DEFAULT_HASH), depth);
                 println!(
                     "{nodes} nodes, {:.0} ms, {:.0} nodes per second",

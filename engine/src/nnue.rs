@@ -11,10 +11,23 @@
 //!
 //! A file stores its own hidden width, from 1 to `HIDDEN` units. `HIDDEN`
 //! is the largest supported width and what `train` writes; 64-unit files
-//! from earlier builds have the same layout and still load. The layout,
+//! from earlier builds have the same layout and still load. A plain
+//! network (`CNN1`) replaces the hand-written evaluation. Its layout,
 //! little-endian, is: magic `CNN1`, hidden width (i32), scale (i32),
 //! feature weights (`INPUTS * hidden` i16), feature bias (`hidden` i16),
 //! output weights (`2 * hidden` i16), output bias (i32).
+//!
+//! A hybrid network (`CRES`) adds two header words after the scale: a mode
+//! (0 replaces, 1 adds a residual correction to the hand-written
+//! evaluation, 2 blends the two) and alpha in thousandths (i32, 0 to
+//! 1000). The weights follow as in `CNN1`. For mode 1 the score is
+//! `hand + alpha * network / 1000`; for mode 2 it is
+//! `((1000 - alpha) * hand + alpha * network) / 1000`. Both use centipawns
+//! and truncate towards zero. A residual network learns the logit
+//! correction to the hand-written evaluation rather than replacing it
+//! (residual learning, after He et al., 2016); a blended one averages two
+//! predictors, which reduces squared error when they disagree (Krogh and
+//! Vedelsby, 1995; Wolpert, 1992).
 //!
 //! The 768-input feature set needs no king-bucket refresh. HalfKP's
 //! king-relative inputs would be about 64 times larger and would need a
@@ -34,6 +47,29 @@ pub const HIDDEN: usize = 256;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 const MAGIC: &[u8; 4] = b"CNN1";
+const HYBRID_MAGIC: &[u8; 4] = b"CRES";
+
+/// How a network combines with the hand-written evaluation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// The network's score replaces the hand-written evaluation.
+    Replace,
+    /// `hand + alpha * network / 1000`, with the network trained on the
+    /// logit correction to the hand-written evaluation.
+    Residual,
+    /// `((1000 - alpha) * hand + alpha * network) / 1000`.
+    Blend,
+}
+
+impl Mode {
+    fn code(self) -> i32 {
+        match self {
+            Mode::Replace => 0,
+            Mode::Residual => 1,
+            Mode::Blend => 2,
+        }
+    }
+}
 
 pub struct Network {
     /// `INPUTS` columns of `hidden()` weights.
@@ -46,6 +82,9 @@ pub struct Network {
     pub output_bias: i32,
     /// Centipawns per unit of output.
     pub scale: i32,
+    pub mode: Mode,
+    /// Alpha in thousandths; 1000 for a plain `CNN1` network.
+    pub alpha_milli: i32,
 }
 
 static NETWORK: OnceLock<Network> = OnceLock::new();
@@ -79,38 +118,71 @@ impl Network {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Network, String> {
-        if bytes.len() < 12 || &bytes[..4] != MAGIC {
+        if bytes.len() < 12 || (&bytes[..4] != MAGIC && &bytes[..4] != HYBRID_MAGIC) {
             return Err(format!("not a network file for this engine ({} bytes)", bytes.len()));
         }
         let int = |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        let (header, mode, alpha_milli) = if &bytes[..4] == MAGIC {
+            (12usize, Mode::Replace, 1000)
+        } else {
+            if bytes.len() < 20 {
+                return Err(format!("hybrid network file is too short ({} bytes)", bytes.len()));
+            }
+            let mode = match int(12) {
+                0 => Mode::Replace,
+                1 => Mode::Residual,
+                2 => Mode::Blend,
+                other => return Err(format!("unknown network mode {other}")),
+            };
+            let alpha_milli = int(16);
+            if !(0..=1000).contains(&alpha_milli) {
+                return Err(format!("network alpha {alpha_milli} is outside 0 to 1000"));
+            }
+            (20usize, mode, alpha_milli)
+        };
         let raw_hidden = int(4);
         if raw_hidden <= 0 || raw_hidden as usize > HIDDEN {
             return Err(format!("the network has {raw_hidden} hidden units, the engine supports 1 to {HIDDEN}"));
         }
         let hidden = raw_hidden as usize;
-        let expected = 12 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
+        let expected = header + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
         if bytes.len() != expected {
             return Err(format!(
                 "network file has {} bytes, expected {expected} for {hidden} hidden units",
                 bytes.len()
             ));
         }
-        let mut words = bytes[12..expected - 4].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b));
+        let mut words = bytes[header..expected - 4].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b));
         let feature_weights: Vec<i16> = words.by_ref().take(INPUTS * hidden).collect();
         let mut feature_bias = [0; HIDDEN];
         feature_bias[..hidden].iter_mut().for_each(|b| *b = words.next().unwrap_or(0));
         let mut output_weights = [0; 2 * HIDDEN];
         output_weights[..2 * hidden].iter_mut().for_each(|w| *w = words.next().unwrap_or(0));
-        Ok(Network { feature_weights, feature_bias, output_weights, output_bias: int(expected - 4), scale: int(8) })
+        Ok(Network {
+            feature_weights,
+            feature_bias,
+            output_weights,
+            output_bias: int(expected - 4),
+            scale: int(8),
+            mode,
+            alpha_milli,
+        })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let hidden = self.hidden();
         assert!((1..=HIDDEN).contains(&hidden), "hidden width {hidden} is out of range");
-        let mut bytes = Vec::with_capacity(12 + 2 * (self.feature_weights.len() + 3 * hidden) + 4);
-        bytes.extend(MAGIC);
+        assert!((0..=1000).contains(&self.alpha_milli), "alpha {} is out of range", self.alpha_milli);
+        let plain = self.mode == Mode::Replace && self.alpha_milli == 1000;
+        let header = if plain { 12 } else { 20 };
+        let mut bytes = Vec::with_capacity(header + 2 * (self.feature_weights.len() + 3 * hidden) + 4);
+        bytes.extend_from_slice(if plain { MAGIC } else { HYBRID_MAGIC });
         bytes.extend((hidden as i32).to_le_bytes());
         bytes.extend(self.scale.to_le_bytes());
+        if !plain {
+            bytes.extend(self.mode.code().to_le_bytes());
+            bytes.extend(self.alpha_milli.to_le_bytes());
+        }
         let words =
             self.feature_weights.iter().chain(&self.feature_bias[..hidden]).chain(&self.output_weights[..2 * hidden]);
         words.for_each(|w| bytes.extend(w.to_le_bytes()));
@@ -168,5 +240,17 @@ impl Network {
         let score = (sum + self.output_bias as i128) * self.scale as i128 / (QA * QB) as i128;
         let bound = MATE_BOUND as i128 - 1;
         score.clamp(-bound, bound) as i32
+    }
+
+    /// Combines the network's score with the hand-written score in
+    /// centipawns, for the side to move.
+    #[inline]
+    pub fn combine(&self, network: i32, hand: i32) -> i32 {
+        let alpha = self.alpha_milli as i64;
+        match self.mode {
+            Mode::Replace => network,
+            Mode::Residual => (hand as i64 + (network as i64 * alpha) / 1000) as i32,
+            Mode::Blend => (((1000 - alpha) * hand as i64 + alpha * network as i64) / 1000) as i32,
+        }
     }
 }
