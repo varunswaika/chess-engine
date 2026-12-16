@@ -4,7 +4,7 @@
 
 use crate::bitboard::*;
 use crate::eval::{piece_square, PHASE_WEIGHT};
-use crate::nnue::{network, Accumulator};
+use crate::nnue::network;
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -154,9 +154,9 @@ pub struct Position {
     pub eg: i32,
     pub phase: i32,
     stack: Vec<Undo>,
-    /// The network's first-layer sums, one per position on the line being
-    /// searched; empty when no network is installed.
-    accumulators: Vec<Accumulator>,
+    /// The network's first-layer sums, two halves for each position on the
+    /// line being searched, kept flat; empty when no network is installed.
+    accumulators: Vec<i16>,
     /// Set while a move is taken back: the accumulator is popped, not updated.
     undoing: bool,
 }
@@ -185,7 +185,7 @@ impl Position {
             eg: 0,
             phase: 0,
             stack: Vec::with_capacity(256),
-            accumulators: network().map(|n| vec![n.empty()]).unwrap_or_default(),
+            accumulators: network().map(|n| n.empty()).unwrap_or_default(),
             undoing: false,
         };
 
@@ -350,10 +350,10 @@ impl Position {
         self.mg += mg;
         self.eg += eg;
         self.phase += PHASE_WEIGHT[piece];
-        if !self.undoing {
-            if let (Some(top), Some(network)) = (self.accumulators.last_mut(), network()) {
-                network.add(top, colour, piece, sq);
-            }
+        if !self.undoing && !self.accumulators.is_empty() {
+            let network = network().expect("an accumulator needs an installed network");
+            let top = self.accumulators.len() - 2 * network.hidden();
+            network.add(&mut self.accumulators[top..], colour, piece, sq);
         }
     }
 
@@ -367,10 +367,10 @@ impl Position {
         self.mg -= mg;
         self.eg -= eg;
         self.phase -= PHASE_WEIGHT[piece];
-        if !self.undoing {
-            if let (Some(top), Some(network)) = (self.accumulators.last_mut(), network()) {
-                network.remove(top, colour, piece, sq);
-            }
+        if !self.undoing && !self.accumulators.is_empty() {
+            let network = network().expect("an accumulator needs an installed network");
+            let top = self.accumulators.len() - 2 * network.hidden();
+            network.remove(&mut self.accumulators[top..], colour, piece, sq);
         }
     }
 
@@ -408,8 +408,10 @@ impl Position {
         let captured_sq = if kind == Move::EN_PASSANT { to ^ 8 } else { to };
         let captured = if m.is_capture() { self.board[captured_sq] } else { EMPTY };
         self.save(captured);
-        if let Some(&top) = self.accumulators.last() {
-            self.accumulators.push(top);
+        if !self.accumulators.is_empty() {
+            let stride = 2 * network().expect("an accumulator needs an installed network").hidden();
+            let top = self.accumulators.len() - stride;
+            self.accumulators.extend_from_within(top..);
         }
 
         if self.ep != NO_SQUARE {
@@ -456,7 +458,11 @@ impl Position {
     /// Takes back the last move, which must be `m`.
     pub fn unmake(&mut self, m: Move) {
         self.undoing = true;
-        self.accumulators.pop();
+        if !self.accumulators.is_empty() {
+            let stride = 2 * network().expect("an accumulator needs an installed network").hidden();
+            let len = self.accumulators.len();
+            self.accumulators.truncate(len - stride);
+        }
         self.side ^= 1;
         let (us, them) = (self.side, self.side ^ 1);
         let (from, to, kind) = (m.from(), m.to(), m.kind());
@@ -484,10 +490,21 @@ impl Position {
         self.undoing = false;
     }
 
+    /// The network's current accumulator, White's half then Black's, if a
+    /// network is installed and this position has one.
+    pub fn accumulator(&self) -> Option<&[i16]> {
+        let stride = 2 * network()?.hidden();
+        let top = self.accumulators.len().checked_sub(stride)?;
+        Some(&self.accumulators[top..])
+    }
+
     /// The network's evaluation for the side to move, if one is installed.
     #[inline]
     pub fn network_eval(&self) -> Option<i32> {
-        Some(network()?.evaluate(self.accumulators.last()?, self.side))
+        let network = network()?;
+        let stride = 2 * network.hidden();
+        let top = self.accumulators.len().checked_sub(stride)?;
+        Some(network.evaluate(&self.accumulators[top..], self.side))
     }
 
     /// Passes the turn. Only the search does this.
