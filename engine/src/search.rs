@@ -61,7 +61,12 @@ pub struct Searcher {
     /// Set from another thread to end the search early.
     pub stop: Arc<AtomicBool>,
     tt: Table,
+    /// Quiet history by side, from and to (butterfly).
     history: Vec<i32>,
+    /// Quiet history by side, moved piece and target square (piece-to).
+    piece_history: Vec<i32>,
+    /// Capture history by side, moved piece, target square and captured piece.
+    capture_history: Vec<i32>,
     /// How far the search's results have recently been from the static
     /// evaluation, by side to move and pawn structure.
     correction: Vec<i32>,
@@ -102,6 +107,8 @@ impl Searcher {
             stop: Arc::new(AtomicBool::new(false)),
             tt: Table::new(hash_megabytes),
             history: vec![0; 2 * 64 * 64],
+            piece_history: vec![0; 2 * 6 * 64],
+            capture_history: vec![0; 2 * 6 * 64 * 6],
             correction: vec![0; 2 * CORRECTION_SIZE],
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
@@ -129,6 +136,8 @@ impl Searcher {
     pub fn clear(&mut self) {
         self.tt.clear();
         self.history.fill(0);
+        self.piece_history.fill(0);
+        self.capture_history.fill(0);
         self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
         self.continuation.iter_mut().for_each(|c| c.fill(0));
@@ -144,7 +153,9 @@ impl Searcher {
         self.aborted = false;
         self.can_abort = false;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.played = [NO_COUNTER; MAX_PLY];
         self.history.iter_mut().for_each(|h| *h /= 2);
+        self.piece_history.iter_mut().for_each(|h| *h /= 2);
 
         let mut root = MoveList::new();
         generate(pos, &mut root, false);
@@ -252,25 +263,51 @@ impl Searcher {
         (side * 64 + m.from()) * 64 + m.to()
     }
 
+    #[inline]
+    fn piece_history_index(side: usize, piece: usize, to: usize) -> usize {
+        (side * 6 + piece) * 64 + to
+    }
+
+    /// The captured piece type for capture history. On an en passant or
+    /// promotion square the target is empty, which reads as a pawn.
+    #[inline]
+    fn captured_piece(pos: &Position, m: Move) -> usize {
+        pos.board[m.to()] as usize % 6
+    }
+
+    #[inline]
+    fn capture_history_index(side: usize, pos: &Position, m: Move) -> usize {
+        let piece = pos.board[m.from()] as usize;
+        let victim = Self::captured_piece(pos, m);
+        ((side * 6 + piece) * 64 + m.to()) * 6 + victim
+    }
+
     /// The continuation history slots of a quiet move at this ply, one and
     /// two plies after the moves that led here (`None` after a null move or
     /// near the root).
     #[inline]
     fn continuation_slots(&self, pos: &Position, m: Move, ply: usize) -> [Option<usize>; 2] {
         let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
-        [1, 2].map(|back| {
-            ply.checked_sub(back).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER).map(|i| i * PIECE_TO + piece_to)
-        })
+        let previous = |back: usize| ply.checked_sub(back).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER);
+        let one = previous(1);
+        // A null move one ply back breaks the link to the move before it.
+        let two = if one.is_some() { previous(2) } else { None };
+        [one, two].map(|i| i.map(|i| i * PIECE_TO + piece_to))
     }
 
     /// History and continuation history together: the order of quiet moves.
     #[inline]
     fn quiet_score(&self, pos: &Position, m: Move, ply: usize) -> i32 {
-        let mut score = self.history[Self::history_index(pos.side, m)];
-        for (table, slot) in self.continuation.iter().zip(self.continuation_slots(pos, m, ply)) {
-            if let Some(slot) = slot {
-                score += table[slot];
-            }
+        let side = pos.side;
+        let piece = pos.board[m.from()] as usize;
+        let slots = self.continuation_slots(pos, m, ply);
+        let mut score = 2 * self.history[Self::history_index(side, m)]
+            + self.piece_history[Self::piece_history_index(side, piece, m.to())];
+        if let Some(slot) = slots[0] {
+            score += 2 * self.continuation[0][slot];
+        }
+        if let Some(slot) = slots[1] {
+            score += self.continuation[1][slot];
         }
         score
     }
@@ -426,6 +463,8 @@ impl Searcher {
         let mut skip_quiets = false;
         let mut quiets = [Move::NONE; 64];
         let mut quiet_count = 0;
+        let mut captures = [Move::NONE; 64];
+        let mut capture_count = 0;
 
         for i in 0..list.len() {
             let m = pick_next(list.as_mut_slice(), &mut scores, i);
@@ -513,13 +552,19 @@ impl Searcher {
                         if quiet {
                             self.reward_quiet(pos, m, depth, ply, &quiets[..quiet_count]);
                         }
+                        self.reward_capture(pos, (!quiet).then_some(m), depth, &captures[..capture_count]);
                         break;
                     }
                 }
             }
-            if quiet && quiet_count < quiets.len() {
-                quiets[quiet_count] = m;
-                quiet_count += 1;
+            if quiet {
+                if quiet_count < quiets.len() {
+                    quiets[quiet_count] = m;
+                    quiet_count += 1;
+                }
+            } else if capture_count < captures.len() {
+                captures[capture_count] = m;
+                capture_count += 1;
             }
         }
 
@@ -615,10 +660,10 @@ impl Searcher {
     }
 
     /// Ordering: the table move, then captures that do not lose material by
-    /// most valuable victim and least valuable attacker, the killer moves of
-    /// this ply, the usual reply to the opponent's last move, quiet moves by
-    /// how often they have caused cutoffs (alone and after the last two moves
-    /// played), and last the losing captures.
+    /// most valuable victim, least valuable attacker and capture history, the
+    /// killer moves of this ply, the usual reply to the opponent's last move,
+    /// quiet moves by how often they have caused cutoffs (alone and after the
+    /// last two moves played), and last the losing captures.
     fn score_moves(&self, pos: &Position, list: &MoveList, scores: &mut [i32; 256], tt_move: Move, ply: usize) {
         let killers = self.killers[ply];
         let counter = match ply.checked_sub(1).map(|p| self.played[p]) {
@@ -632,10 +677,12 @@ impl Searcher {
                 // An en passant victim is not on the target square.
                 let victim = if m.is_capture() { (pos.board[m.to()] as usize % 6) as i32 + 1 } else { 0 };
                 let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
+                let history = self.capture_history[Self::capture_history_index(pos.side, pos, m)];
+                let score = gain * 1024 + history / 16;
                 if !pos.see_at_least(m, 0) {
-                    gain - CAPTURE_SCORE
+                    score - CAPTURE_SCORE
                 } else {
-                    gain + CAPTURE_SCORE
+                    score + CAPTURE_SCORE
                 }
             } else if m == killers[0] {
                 KILLER_SCORE + 1
@@ -660,25 +707,53 @@ impl Searcher {
         if let Some(index) = ply.checked_sub(1).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER) {
             self.counters[index / 64][index % 64] = m;
         }
-        // Large enough that a few cutoffs move a score a long way.
-        let bonus = (32 * depth * depth).min(2400);
-        // The update shrinks as the value nears its limit, so scores stay
-        // bounded and recent results count most.
-        let gravity = |h: &mut i32, bonus: i32| *h += bonus - *h * bonus.abs() / HISTORY_MAX;
-        let mut update = |m: Move, bonus: i32| {
-            let slots = self.continuation_slots(pos, m, ply);
-            gravity(&mut self.history[Self::history_index(side, m)], bonus);
-            for (table, slot) in self.continuation.iter_mut().zip(slots) {
+        let bonus = Self::history_bonus(depth);
+        let update = |this: &mut Self, m: Move, bonus: i32| {
+            let piece = pos.board[m.from()] as usize;
+            let slots = this.continuation_slots(pos, m, ply);
+            gravity(&mut this.history[Self::history_index(side, m)], bonus);
+            gravity(&mut this.piece_history[Self::piece_history_index(side, piece, m.to())], bonus);
+            for (table, slot) in this.continuation.iter_mut().zip(slots) {
                 if let Some(slot) = slot {
                     gravity(&mut table[slot], bonus);
                 }
             }
         };
-        update(m, bonus);
+        update(self, m, bonus);
         for &other in failed {
-            update(other, -bonus);
+            update(self, other, -bonus);
         }
     }
+
+    /// A node failed high: reward the capture that did it (if any), and mark
+    /// down the captures that were tried before it and did not.
+    fn reward_capture(&mut self, pos: &Position, best: Option<Move>, depth: i32, failed: &[Move]) {
+        let side = pos.side;
+        let bonus = Self::history_bonus(depth);
+        if let Some(m) = best {
+            let index = Self::capture_history_index(side, pos, m);
+            gravity(&mut self.capture_history[index], bonus);
+        }
+        for &other in failed {
+            let index = Self::capture_history_index(side, pos, other);
+            gravity(&mut self.capture_history[index], -bonus);
+        }
+    }
+
+    /// Large enough that a few cutoffs move a score a long way.
+    #[inline]
+    fn history_bonus(depth: i32) -> i32 {
+        (32 * depth * depth).min(2400)
+    }
+}
+
+/// History gravity: move `h` towards the bonus, more slowly near the limit.
+/// The update shrinks as the value nears its limit, so scores stay bounded
+/// and recent results count most.
+#[inline]
+fn gravity(h: &mut i32, bonus: i32) {
+    let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
+    *h = (*h + bonus - *h * bonus.abs() / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX);
 }
 
 /// Selection sort step: bring the best remaining move to position `i`.
@@ -693,4 +768,117 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     moves.swap(i, best);
     scores.swap(i, best);
     moves[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notation::find_move;
+
+    #[test]
+    fn gravity_keeps_scores_bounded() {
+        let mut h = 0;
+        for _ in 0..100 {
+            gravity(&mut h, 2400);
+            assert!(h.abs() <= HISTORY_MAX);
+        }
+        assert_eq!(h, HISTORY_MAX);
+        for _ in 0..100 {
+            gravity(&mut h, -2400);
+            assert!(h.abs() <= HISTORY_MAX);
+        }
+        assert!(h < -HISTORY_MAX / 2);
+        gravity(&mut h, HISTORY_MAX * 4);
+        assert_eq!(h, HISTORY_MAX);
+    }
+
+    #[test]
+    fn quiet_history_uses_side_piece_from_and_to() {
+        let pos = Position::start();
+        let m = Move::new(12, 28, Move::DOUBLE_PUSH);
+        let base = Searcher::new(1).quiet_score(&pos, m, 0);
+        let mut searcher = Searcher::new(1);
+        let butterfly = Searcher::history_index(pos.side, m);
+        let piece = Searcher::piece_history_index(pos.side, PAWN, m.to());
+        searcher.history[butterfly] = 100;
+        searcher.piece_history[piece] = 50;
+        assert_eq!(searcher.quiet_score(&pos, m, 0), base + 2 * 100 + 50);
+        assert_ne!(butterfly, Searcher::history_index(pos.side ^ 1, m));
+        assert_ne!(piece, Searcher::piece_history_index(pos.side, KNIGHT, m.to()));
+    }
+
+    #[test]
+    fn continuation_history_links_one_and_two_plies_back_but_not_across_null() {
+        let mut searcher = Searcher::new(1);
+        let pos = Position::start();
+        let m = Move::new(12, 28, Move::DOUBLE_PUSH);
+        let piece_to = (pos.side * 6 + PAWN) * 64 + m.to();
+        searcher.played[0] = 600;
+        searcher.played[1] = 500;
+        assert_eq!(
+            searcher.continuation_slots(&pos, m, 2),
+            [Some(500 * PIECE_TO + piece_to), Some(600 * PIECE_TO + piece_to)]
+        );
+        assert_eq!(searcher.continuation_slots(&pos, m, 1), [Some(600 * PIECE_TO + piece_to), None]);
+        searcher.played[1] = NO_COUNTER;
+        assert_eq!(searcher.continuation_slots(&pos, m, 2), [None, None]);
+    }
+
+    #[test]
+    fn capture_history_is_indexed_by_side_piece_target_and_victim() {
+        let pos = Position::from_fen("4k3/8/8/1p1p4/8/2N5/8/4K3 w - - 0 1").unwrap();
+        let m = find_move(&pos, "c3d5").unwrap();
+        let index = Searcher::capture_history_index(pos.side, &pos, m);
+        assert_eq!(Searcher::captured_piece(&pos, m), PAWN);
+        assert_ne!(index, Searcher::capture_history_index(pos.side ^ 1, &pos, m));
+        let other_to = find_move(&pos, "c3b5").unwrap();
+        assert_ne!(index, Searcher::capture_history_index(pos.side, &pos, other_to));
+        let queen_pos = Position::from_fen("4k3/8/8/1p1q4/8/2N5/8/4K3 w - - 0 1").unwrap();
+        let queen = find_move(&queen_pos, "c3d5").unwrap();
+        assert_eq!(Searcher::captured_piece(&queen_pos, queen), QUEEN);
+        assert_ne!(index, Searcher::capture_history_index(queen_pos.side, &queen_pos, queen));
+    }
+
+    #[test]
+    fn capture_history_updates_rewards_and_capture_order() {
+        let pos = Position::from_fen("4k3/8/8/1p1p4/8/2N5/8/4K3 w - - 0 1").unwrap();
+        let good = find_move(&pos, "c3d5").unwrap();
+        let bad = find_move(&pos, "c3b5").unwrap();
+        let mut searcher = Searcher::new(1);
+        searcher.reward_capture(&pos, Some(good), 6, &[bad]);
+        assert!(searcher.capture_history[Searcher::capture_history_index(pos.side, &pos, good)] > 0);
+        assert!(searcher.capture_history[Searcher::capture_history_index(pos.side, &pos, bad)] < 0);
+
+        let list = crate::movegen::legal_moves(&pos);
+        let mut scores = [0i32; 256];
+        searcher.score_moves(&pos, &list, &mut scores, Move::NONE, 0);
+        let score = |target: Move| {
+            let i = list.as_slice().iter().position(|&m| m == target).unwrap();
+            scores[i]
+        };
+        assert!(score(good) > score(bad));
+    }
+
+    #[test]
+    fn tt_move_then_killer_then_countermove_then_quiet() {
+        let pos = Position::start();
+        let list = crate::movegen::legal_moves(&pos);
+        let moves: Vec<Move> = list.as_slice().to_vec();
+        let quiets: Vec<Move> = moves.iter().copied().filter(|m| m.is_quiet()).take(3).collect();
+        let (tt, killer, counter) = (quiets[0], quiets[1], quiets[2]);
+        let mut searcher = Searcher::new(1);
+        searcher.killers[1][0] = killer;
+        let previous = (pos.side * 6 + PAWN) * 64 + 12;
+        searcher.played[0] = previous;
+        searcher.counters[previous / 64][previous % 64] = counter;
+        let mut scores = [0i32; 256];
+        searcher.score_moves(&pos, &list, &mut scores, tt, 1);
+        assert_eq!(scores[list.as_slice().iter().position(|&m| m == tt).unwrap()], TT_MOVE_SCORE);
+        searcher.score_moves(&pos, &list, &mut scores, Move::NONE, 1);
+        let score = |target: Move| scores[list.as_slice().iter().position(|&m| m == target).unwrap()];
+        assert_eq!(score(killer), KILLER_SCORE + 1);
+        assert_eq!(score(counter), KILLER_SCORE - 1);
+        assert!(score(killer) > score(counter));
+        assert!(score(counter) > score(quiets[0]));
+    }
 }
