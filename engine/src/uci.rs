@@ -52,8 +52,8 @@ pub fn parse_go(tokens: &[&str]) -> Go {
 /// catches an iteration that runs long, and never risks the flag.
 pub fn search_limits(go: &Go, side: usize) -> Limits {
     let mut limits = Limits {
-        depth: go.depth.filter(|&d| d > 0).map(|d| d as i32),
-        nodes: go.nodes.filter(|&n| n > 0),
+        depth: go.depth.map(|d| d.min(i32::MAX as u64) as i32),
+        nodes: go.nodes,
         move_time: go.movetime.map(|t| t as f64),
         soft_time: None,
     };
@@ -232,7 +232,9 @@ mod program {
                 "go" => {
                     let go = parse_go(&tokens[1..]);
                     let limits = search_limits(&go, pos.side);
-                    infinite = go.infinite;
+                    let bounded = limits.depth.is_some() || limits.nodes.is_some() || limits.move_time.is_some();
+                    let wait_for_stop = go.infinite || !bounded;
+                    infinite = wait_for_stop;
                     stop.store(false, Ordering::Relaxed);
                     searching.store(true, Ordering::Release);
                     let (searcher, stop, searching, mut pos) =
@@ -240,9 +242,9 @@ mod program {
                     worker = Some(thread::spawn(move || {
                         let mut searcher = searcher.lock().expect("searcher lock");
                         let outcome = searcher.search(&mut pos, &limits, &mut |info| println!("{}", format_info(info)));
-                        // "go infinite" may not answer until told to stop,
-                        // even if the search has nothing left to do.
-                        while go.infinite && !stop.load(Ordering::Relaxed) {
+                        // "go infinite" and a search with no limit may not answer
+                        // until told to stop, even if the search has nothing left to do.
+                        while wait_for_stop && !stop.load(Ordering::Relaxed) {
                             thread::sleep(Duration::from_millis(1));
                         }
                         drop(searcher);

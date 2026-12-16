@@ -2,7 +2,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use chess::position::Position;
 
 struct Engine {
     child: Child,
@@ -82,4 +84,56 @@ fn answers_during_a_search_and_stop_ends_it_at_once() {
     )
     .is_some());
     engine.end();
+}
+
+#[test]
+fn malformed_commands_and_tiny_go_return_legal_moves() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    engine.send("this is not a command");
+    engine.send("position fen not a fen");
+    engine.send("position startpos moves e2e4 e2e4");
+    engine.send("setoption name Hash value not-a-number");
+    engine.send("setoption name EvalFile value /no/such/network");
+    engine.send("position startpos moves e2e4");
+    engine.send("go movetime 0");
+    let reply = engine.wait_for("bestmove");
+    let pos = chess::uci::parse_position(&["startpos", "moves", "e2e4"]).unwrap();
+    assert!(chess::notation::find_move(&pos, reply.trim_start_matches("bestmove ")).is_some());
+    engine.send("position startpos");
+    engine.send("go nodes 0");
+    let reply = engine.wait_for("bestmove");
+    assert!(chess::notation::find_move(&Position::start(), reply.trim_start_matches("bestmove ")).is_some());
+    engine.send("go");
+    engine.send("stop");
+    let reply = engine.wait_for("bestmove");
+    assert!(chess::notation::find_move(&Position::start(), reply.trim_start_matches("bestmove ")).is_some());
+    engine.end();
+}
+
+#[test]
+fn an_unbounded_go_ends_at_end_of_input() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_uci"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"uci\nposition startpos\ngo\n").unwrap();
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("engine did not exit after end of input");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

@@ -84,6 +84,7 @@ pub struct Searcher {
     can_abort: bool,
     root_move: Move,
     root_score: i32,
+    root_best: Move,
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -118,6 +119,7 @@ impl Searcher {
             can_abort: false,
             root_move: Move::NONE,
             root_score: 0,
+            root_best: Move::NONE,
         }
     }
 
@@ -132,6 +134,7 @@ impl Searcher {
         self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
         self.continuation.iter_mut().for_each(|c| c.fill(0));
+        self.root_best = Move::NONE;
     }
 
     /// Finds the best move for the side to move. `on_info` is called after
@@ -143,6 +146,7 @@ impl Searcher {
         self.nodes = 0;
         self.aborted = false;
         self.can_abort = false;
+        self.root_best = Move::NONE;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history.iter_mut().for_each(|h| *h /= 2);
 
@@ -175,6 +179,7 @@ impl Searcher {
             info.nodes = self.nodes;
             info.time = now_ms() - start;
             info.pv = self.pv[0][..self.pv_len[0]].to_vec();
+            self.root_best = best;
             on_info(&info);
             // The first iteration always completes, so there is always a move.
             self.can_abort = true;
@@ -351,6 +356,11 @@ impl Searcher {
                 }
             }
         }
+        if root && self.root_best != Move::NONE {
+            // The previous best is always searched first, so a cutoff or an
+            // interrupted iteration can only replace it with a better move.
+            tt_move = self.root_best;
+        }
 
         let raw_eval = match entry {
             _ if in_check => -MATE,
@@ -406,7 +416,7 @@ impl Searcher {
         }
         // With no move from the table, ordering is poor and a full-depth
         // search is expensive: look a little less deep.
-        if depth >= 4 && tt_move == Move::NONE && !in_check {
+        if !root && depth >= 4 && tt_move == Move::NONE && !in_check {
             depth -= 1;
         }
 
@@ -693,4 +703,32 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     moves.swap(i, best);
     scores.swap(i, best);
     moves[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::legal_moves;
+
+    #[test]
+    fn a_missing_table_move_does_not_shallow_the_root() {
+        let mut pos = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mut searcher = Searcher::new(1);
+        searcher.search_root(&mut pos, 4, 0);
+        let entry = searcher.tt.probe(pos.hash).expect("root entry");
+        assert_eq!(entry.depth, 4);
+        assert_ne!(entry.best, Move::NONE);
+    }
+
+    #[test]
+    fn the_previous_root_best_is_searched_first() {
+        let mut pos = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let list = legal_moves(&pos);
+        let chosen = list.as_slice()[list.len() - 1];
+        let mut searcher = Searcher::new(1);
+        searcher.root_best = chosen;
+        searcher.search_root(&mut pos, 4, 0);
+        let entry = searcher.tt.probe(pos.hash).expect("root entry");
+        assert_eq!(entry.best, chosen);
+    }
 }

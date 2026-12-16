@@ -58,6 +58,11 @@ fn finds_forced_mates_in_one_two_and_three() {
 }
 
 #[test]
+fn checkmate_on_the_hundredth_halfmove_still_wins() {
+    assert_eq!(best("7k/8/6K1/8/8/8/8/1R6 w - - 99 80", depth(3)), ("b1b8".into(), MATE - 1));
+}
+
+#[test]
 fn takes_a_hanging_queen() {
     assert_eq!(best("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", depth(4)).0, "d2d5");
 }

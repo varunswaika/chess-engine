@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 
 use crate::bitboard::WHITE;
+use crate::search::MATE_BOUND;
 
 pub const INPUTS: usize = 768;
 pub const HIDDEN: usize = 64;
@@ -97,7 +98,7 @@ impl Network {
         for (perspective, half) in accumulator.iter_mut().enumerate() {
             let at = feature(perspective, colour, piece, sq) * HIDDEN;
             for (a, w) in half.iter_mut().zip(&self.feature_weights[at..at + HIDDEN]) {
-                *a += *w;
+                *a = a.wrapping_add(*w);
             }
         }
     }
@@ -107,7 +108,7 @@ impl Network {
         for (perspective, half) in accumulator.iter_mut().enumerate() {
             let at = feature(perspective, colour, piece, sq) * HIDDEN;
             for (a, w) in half.iter_mut().zip(&self.feature_weights[at..at + HIDDEN]) {
-                *a -= *w;
+                *a = a.wrapping_sub(*w);
             }
         }
     }
@@ -115,12 +116,14 @@ impl Network {
     /// Centipawns for the side to move.
     #[inline]
     pub fn evaluate(&self, accumulator: &Accumulator, side: usize) -> i32 {
-        let mut sum = 0i32;
+        let mut sum = 0i64;
         for (half, weights) in [side, side ^ 1].into_iter().zip(self.output_weights.as_chunks::<HIDDEN>().0) {
             for (a, w) in accumulator[half].iter().zip(weights) {
-                sum += (*a as i32).clamp(0, QA) * *w as i32;
+                sum += (*a as i32).clamp(0, QA) as i64 * *w as i64;
             }
         }
-        (sum + self.output_bias) * self.scale / (QA * QB)
+        let score = (sum + self.output_bias as i64) * self.scale as i64 / (QA * QB) as i64;
+        let bound = MATE_BOUND as i64 - 1;
+        score.clamp(-bound, bound) as i32
     }
 }
