@@ -45,6 +45,17 @@ impl MoveList {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Keeps only moves for which `keep` is true, preserving order.
+    pub fn retain(&mut self, mut keep: impl FnMut(Move) -> bool) {
+        let mut out = 0;
+        for i in 0..self.len {
+            if keep(self.moves[i]) {
+                self.moves[out] = self.moves[i];
+                out += 1;
+            }
+        }
+        self.len = out;
+    }
 }
 
 impl Default for MoveList {

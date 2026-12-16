@@ -43,9 +43,17 @@ cargo build --release --manifest-path engine/Cargo.toml
 engine/target/release/uci
 ```
 
-Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash`, `position`, `go` (`depth`,
-`nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`, `infinite`, `perft`), `stop`,
-`quit`.
+Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash`, `EvalFile`, `SyzygyPath`,
+`SyzygyProbeLimit`, `Syzygy50MoveRule`, `position`, `go` (`depth`, `nodes`, `movetime`,
+`wtime`/`btime`/`winc`/`binc`/`movestogo`, `infinite`, `perft`), `stop`, `quit`.
+
+Endgame tablebases are an optional build feature, then configured with `SyzygyPath`:
+
+```
+cargo build --release --manifest-path engine/Cargo.toml --features syzygy
+```
+
+[tablebases.md](tablebases.md) covers the table files, licences, sizes and options.
 
 Counting positions and timing the search from the command line:
 
