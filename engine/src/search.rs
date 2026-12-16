@@ -564,12 +564,50 @@ impl Searcher {
             return evaluate(pos);
         }
 
-        // In check there is no "standing pat": every evasion must be tried.
         let in_check = pos.in_check();
+        let pv_node = beta - alpha > 1;
+        let entry = self.tt.probe(pos.hash);
+        let tt_move = entry.map_or(Move::NONE, |e| e.best);
+        if let Some(entry) = entry {
+            // Every entry was searched at least as deep as a quiescence node.
+            let score = score_from_tt(entry.score as i32, ply);
+            if !pv_node
+                && (entry.bound() == EXACT
+                    || (entry.bound() == LOWER && score >= beta)
+                    || (entry.bound() == UPPER && score <= alpha))
+            {
+                return score;
+            }
+        }
+
+        // In check there is no "standing pat": every evasion must be tried.
+        let raw_eval = if in_check {
+            0
+        } else {
+            match entry {
+                Some(entry) => entry.eval as i32,
+                None => evaluate(pos),
+            }
+        };
         let mut best = -MATE + ply as i32;
         if !in_check {
-            best = self.corrected(evaluate(pos), self.correction_index(pos));
+            best = self.corrected(raw_eval, self.correction_index(pos));
+            if let Some(entry) = entry {
+                let score = entry.score as i32;
+                if score.abs() < MATE_BOUND {
+                    let fits = match entry.bound() {
+                        LOWER => score > best,
+                        UPPER => score < best,
+                        _ => true,
+                    };
+                    if fits {
+                        best = score;
+                    }
+                }
+            }
             if best >= beta {
+                let stored = score_to_tt(best, ply);
+                self.tt.store(pos.hash, Move::NONE, stored, raw_eval, 0, LOWER, false);
                 return best;
             }
             alpha = alpha.max(best);
@@ -578,7 +616,8 @@ impl Searcher {
         let mut list = MoveList::new();
         generate(pos, &mut list, !in_check);
         let mut scores = [0i32; 256];
-        self.score_moves(pos, &list, &mut scores, Move::NONE, ply);
+        self.score_moves(pos, &list, &mut scores, tt_move, ply);
+        let mut best_move = Move::NONE;
         for i in 0..list.len() {
             let m = pick_next(list.as_mut_slice(), &mut scores, i);
             // A capture that loses material will not rescue the position.
@@ -595,12 +634,17 @@ impl Searcher {
                 best = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = m;
                     if alpha >= beta {
                         break;
                     }
                 }
             }
         }
+        let bound = if best >= beta { LOWER } else { UPPER };
+        let stored = score_to_tt(best, ply);
+        let eval = if in_check { 0 } else { raw_eval };
+        self.tt.store(pos.hash, best_move, stored, eval, 0, bound, false);
         best
     }
 
