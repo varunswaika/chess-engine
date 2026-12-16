@@ -99,6 +99,31 @@ fn tactical_searches_always_return_a_legal_move() {
 }
 
 #[test]
+fn low_eval_nodes_still_find_captures_and_mates() {
+    let (m, _) = best("4k3/8/8/3q4/2P5/8/8/4K3 w - - 0 1", depth(6));
+    assert_eq!(m, "c4d5");
+    // Down material, but 1.Ra8# still wins.
+    assert_eq!(best("6k1/5ppp/8/3n3n/8/8/8/R3K3 w - - 0 1", depth(4)), ("a1a8".into(), MATE - 1));
+}
+
+#[test]
+fn a_losing_position_gets_a_legal_move_and_a_negative_score() {
+    let fen = "4k3/8/8/8/8/8/8/Q3K3 b - - 0 1";
+    let (m, score) = best(fen, depth(6));
+    assert!(chess::notation::find_move(&Position::from_fen(fen).unwrap(), &m).is_some());
+    assert!(score < 0, "{score}");
+}
+
+#[test]
+fn stalemate_scores_zero_and_has_no_move() {
+    let fen = "k7/2K5/1Q6/8/8/8/8/8 b - - 0 1";
+    let mut pos = Position::from_fen(fen).unwrap();
+    let outcome = Searcher::new(4).search(&mut pos, &depth(4), &mut |_| {});
+    assert!(outcome.best.is_none());
+    assert_eq!(outcome.info.score, 0);
+}
+
+#[test]
 fn always_returns_a_legal_move_however_tight_the_limit() {
     let tight = [
         Limits { move_time: Some(0.0), ..Limits::default() },

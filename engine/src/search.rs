@@ -28,6 +28,11 @@ const PROBCUT_MIN_DEPTH: i32 = 4;
 const PROBCUT_REDUCTION: i32 = 4;
 const PROBCUT_MARGIN: i32 = 168;
 const PROBCUT_IMPROVING: i32 = 61;
+/// Razoring: when the static evaluation is this far below alpha (plus a
+/// term per depth squared), check with quiescence whether it can fail low.
+/// Stockfish 16 values, in centipawns.
+const RAZOR_BASE: i32 = 456;
+const RAZOR_DEPTH: i32 = 252;
 /// Correction history: entries per side, and the fixed-point scale and
 /// limit of each entry (a correction of at most 64 centipawns).
 const CORRECTION_SIZE: usize = 1 << 14;
@@ -389,6 +394,24 @@ impl Searcher {
         };
 
         if !pv_node && !in_check {
+            // Razoring: far below alpha, verify with quiescence that even
+            // captures cannot reach it before failing low.
+            let razor = RAZOR_BASE + RAZOR_DEPTH * depth * depth;
+            if alpha.abs() < MATE_BOUND - razor && static_eval < alpha - razor {
+                let value = self.quiesce(pos, alpha - 1, alpha, ply);
+                if self.aborted {
+                    return 0;
+                }
+                if value < alpha && value.abs() < MATE_BOUND {
+                    // A position with no legal move is stalemate, not a loss.
+                    let mut moves = MoveList::new();
+                    generate(pos, &mut moves, false);
+                    if moves.is_empty() {
+                        return 0;
+                    }
+                    return value;
+                }
+            }
             // Reverse futility: so far ahead that a shallow search cannot
             // be expected to bring the score back under beta.
             if depth <= 7 && beta.abs() < MATE_BOUND && static_eval - 80 * (depth - improving as i32) >= beta {
