@@ -5,6 +5,8 @@ use chess::game::status;
 use chess::notation::move_to_uci;
 use chess::position::{Position, START_FEN};
 use chess::search::{Limits, Searcher, MATE};
+use chess::uci::{parse_go, search_limits};
+use std::time::{Duration, Instant};
 
 fn best(fen: &str, limits: Limits) -> (String, i32) {
     let mut pos = Position::from_fen(fen).unwrap();
@@ -88,4 +90,28 @@ fn mates_with_king_and_rook_against_king() {
     }
     let end = status(&pos);
     assert_eq!((end.reason, end.result), (Some("checkmate"), Some("white")));
+}
+
+#[test]
+fn clock_limits_always_finish_with_a_legal_move() {
+    let scenarios: [&[&str]; 6] = [
+        &["wtime", "50"],
+        &["wtime", "100", "winc", "20"],
+        &["wtime", "200", "movestogo", "1"],
+        &["btime", "50"],
+        &["movetime", "40"],
+        &["wtime", "0"],
+    ];
+    for tokens in scenarios {
+        let go = parse_go(tokens);
+        let side = if tokens[0] == "btime" { 1 } else { 0 };
+        let limits = search_limits(&go, side);
+        let started = Instant::now();
+        let mut pos = Position::start();
+        let outcome = Searcher::new(4).search(&mut pos, &limits, &mut |_| {});
+        assert!(outcome.best.is_some(), "{tokens:?}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{tokens:?}");
+        let text = move_to_uci(outcome.best.unwrap());
+        assert!(chess::notation::find_move(&Position::start(), &text).is_some(), "{tokens:?}");
+    }
 }

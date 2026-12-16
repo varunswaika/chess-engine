@@ -84,6 +84,8 @@ pub struct Searcher {
     can_abort: bool,
     root_move: Move,
     root_score: i32,
+    /// Nodes spent on the best root move in the current iteration.
+    root_move_nodes: u64,
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -118,6 +120,7 @@ impl Searcher {
             can_abort: false,
             root_move: Move::NONE,
             root_score: 0,
+            root_move_nodes: 0,
         }
     }
 
@@ -155,9 +158,12 @@ impl Searcher {
         };
         let mut best = first;
         let mut stable = 0;
+        let mut recent_scores = [0i32; 4];
+        let hard_time = limits.move_time.unwrap_or(f64::INFINITY);
 
         let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 1).clamp(1, MAX_PLY as i32 - 1);
         for depth in 1..=max_depth {
+            let nodes_before = self.nodes;
             let score = self.search_root(pos, depth, info.score);
             // An interrupted iteration still counts if it finished at least
             // one move: the previous best move is searched first, so
@@ -182,14 +188,34 @@ impl Searcher {
             if score.abs() >= MATE_BOUND && depth >= MATE - score.abs() {
                 break;
             }
+            if info.time >= hard_time {
+                break;
+            }
             if let Some(soft) = limits.soft_time {
                 // Spend less on a move that has stayed best for several
-                // iterations, more on one that has just changed.
-                let scale = [1.6, 1.25, 1.0, 0.85, 0.7][stable.min(4)];
-                if root.len() == 1 || info.time >= soft * scale {
+                // iterations, more on one that has just changed or whose
+                // score has dropped. If most nodes went to lines other than
+                // the best move, allow extra time to check it.
+                let stability = [1.6, 1.25, 1.0, 0.85, 0.7][stable.min(4)];
+                let count = (depth as usize - 1).min(recent_scores.len());
+                let drop = if count >= 2 {
+                    let average = recent_scores[..count].iter().sum::<i32>() as f64 / count as f64;
+                    (average - score as f64).max(0.0)
+                } else {
+                    0.0
+                };
+                let panic = 1.0 + (drop / 250.0).min(0.35);
+                let iteration_nodes = (self.nodes - nodes_before).max(1) as f64;
+                let best_share = (self.root_move_nodes as f64 / iteration_nodes).clamp(0.0, 1.0);
+                let node_share = 1.0 + (0.5 - best_share).max(0.0);
+                let scale = stability * panic * node_share;
+                let target = (soft * scale).min(hard_time * 0.95);
+                if root.len() == 1 || info.time >= target {
                     break;
                 }
             }
+            recent_scores.rotate_right(1);
+            recent_scores[0] = score;
         }
         info.nodes = self.nodes;
         info.time = now_ms() - start;
@@ -201,6 +227,7 @@ impl Searcher {
     /// outside it.
     fn search_root(&mut self, pos: &mut Position, depth: i32, previous: i32) -> i32 {
         self.root_move = Move::NONE;
+        self.root_move_nodes = 0;
         if depth < 5 || previous.abs() >= MATE_BOUND {
             return self.negamax(pos, depth, -MATE, MATE, 0, false, false);
         }
@@ -224,9 +251,10 @@ impl Searcher {
     }
 
     fn check_limits(&mut self) {
-        if self.can_abort
-            && (self.nodes >= self.node_limit || self.stop.load(Ordering::Relaxed) || now_ms() >= self.deadline)
-        {
+        // The hard time limit applies from the first iteration; node and
+        // stop limits wait until there is a completed move to return.
+        let time_up = now_ms() >= self.deadline;
+        if time_up || (self.can_abort && (self.nodes >= self.node_limit || self.stop.load(Ordering::Relaxed))) {
             self.aborted = true;
         }
     }
@@ -456,6 +484,7 @@ impl Searcher {
             }
 
             let moved = pos.board[m.from()] as usize;
+            let root_nodes_before = self.nodes;
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             let mut score;
@@ -487,6 +516,7 @@ impl Searcher {
                     score = -self.negamax(pos, depth - 1, -beta, -alpha, ply + 1, true, false);
                 }
             }
+            let root_nodes_used = self.nodes - root_nodes_before;
             pos.unmake(m);
             searched += 1;
             if self.aborted {
@@ -501,6 +531,7 @@ impl Searcher {
                     if root {
                         self.root_move = m;
                         self.root_score = score;
+                        self.root_move_nodes = root_nodes_used;
                     }
                     if pv_node {
                         let (head, tail) = self.pv.split_at_mut(ply + 1);
