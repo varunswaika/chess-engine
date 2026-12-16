@@ -4,9 +4,10 @@
 use std::sync::OnceLock;
 
 use chess::bitboard::{BLACK, KING, KNIGHT, PAWN, QUEEN, WHITE};
-use chess::nnue::{install, Network, HIDDEN, INPUTS};
+use chess::nnue::{install, Network, HIDDEN, INPUTS, QA};
 use chess::notation::find_move;
 use chess::position::Position;
+use chess::search::MATE_BOUND;
 
 fn random_network(hidden: usize, mut seed: u64) -> Network {
     let mut random = move || {
@@ -138,5 +139,68 @@ fn networks_round_trip_at_each_width() {
         too_wide[4..8].copy_from_slice(&((HIDDEN + 1) as i32).to_le_bytes());
         assert!(Network::from_bytes(&too_wide).is_err());
         assert!(Network::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+}
+
+#[test]
+fn extreme_network_weights_do_not_overflow() {
+    let network = Network {
+        feature_weights: vec![i16::MAX; INPUTS * HIDDEN],
+        feature_bias: [i16::MAX; HIDDEN],
+        output_weights: [i16::MAX; 2 * HIDDEN],
+        output_bias: i32::MAX,
+        scale: i32::MAX,
+    };
+    let mut accumulator = vec![0i16; 2 * HIDDEN];
+    network.add(&mut accumulator, WHITE, 0, 0);
+    network.add(&mut accumulator, WHITE, 0, 1);
+    network.add(&mut accumulator, WHITE, 0, 2);
+    network.remove(&mut accumulator, WHITE, 0, 2);
+    network.remove(&mut accumulator, WHITE, 0, 1);
+    network.remove(&mut accumulator, WHITE, 0, 0);
+    assert_eq!(accumulator, vec![0i16; 2 * HIDDEN]);
+
+    let saturated = vec![QA as i16; 2 * HIDDEN];
+    assert_eq!(network.evaluate(&saturated, WHITE), MATE_BOUND - 1);
+    let negative = Network { scale: i32::MIN, ..network };
+    assert_eq!(negative.evaluate(&saturated, WHITE), -(MATE_BOUND - 1));
+}
+
+#[test]
+fn undo_and_null_restore_every_field() {
+    install_test_network();
+    let mut seed = 0xdead_beef_cafe_f00du64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..6 {
+        let mut pos = Position::start();
+        for _ in 0..60 {
+            let list = chess::movegen::legal_moves(&pos);
+            if list.is_empty() {
+                break;
+            }
+            let m = list.as_slice()[(random() % list.len() as u64) as usize];
+            let before = (pos.fen(), pos.hash, pos.mg, pos.eg, pos.phase, pos.ply(), pos.network_eval());
+            pos.make(m);
+            assert_eq!(pos.hash, pos.compute_hash());
+            let fresh = Position::from_fen(&pos.fen()).unwrap();
+            assert_eq!(pos.network_eval(), fresh.network_eval());
+            pos.unmake(m);
+            assert_eq!((pos.fen(), pos.hash, pos.mg, pos.eg, pos.phase, pos.ply(), pos.network_eval()), before);
+            pos.make(m);
+            if !pos.in_check() && random() % 5 == 0 {
+                let before = (pos.fen(), pos.hash, pos.mg, pos.eg, pos.phase, pos.ply(), pos.network_eval());
+                pos.make_null();
+                assert_eq!(pos.hash, pos.compute_hash());
+                let fresh = Position::from_fen(&pos.fen()).unwrap();
+                assert_eq!(pos.network_eval(), fresh.network_eval());
+                pos.unmake_null();
+                assert_eq!((pos.fen(), pos.hash, pos.mg, pos.eg, pos.phase, pos.ply(), pos.network_eval()), before);
+            }
+        }
     }
 }

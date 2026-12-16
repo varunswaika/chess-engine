@@ -14,6 +14,7 @@ use crate::bitboard::*;
 use crate::position::{Move, Position, NO_SQUARE};
 
 /// A fixed-size list; no position has more than 218 legal moves.
+#[derive(Clone, Copy)]
 pub struct MoveList {
     moves: [Move; 256],
     len: usize,
