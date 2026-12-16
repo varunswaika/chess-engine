@@ -45,8 +45,9 @@ engine/target/release/uci
 
 Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash|EvalFile|BookFile|BookDepth|BookRandom|SyzygyPath|SyzygyProbeLimit|Syzygy50MoveRule`,
 `position`, `go` (`depth`, `nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`,
-`infinite`, `perft`), `stop`, `quit`. An optional CNN1/CNN2 network can be installed with
-`setoption name EvalFile value engine/nets/net-64.bin`; without one the hand-written evaluation is used.
+`infinite`, `perft`), `stop`, `quit`. An optional network can be installed with
+`setoption name EvalFile value engine/nets/net-64.bin` (or `net-64-residual.bin`, a residual
+network); without one the hand-written evaluation is used.
 
 ## Opening book
 
