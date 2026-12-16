@@ -172,10 +172,8 @@ fn mop_up(pos: &Position, winner: usize) -> i32 {
     10 * from_centre + 4 * (14 - apart)
 }
 
-pub fn evaluate(pos: &Position) -> i32 {
-    if let Some(score) = pos.network_eval() {
-        return score;
-    }
+/// The hand-written evaluation, in centipawns for the side to move.
+pub fn hand_eval(pos: &Position) -> i32 {
     let (mut mg, mut eg) = (pos.mg, pos.eg);
     terms(pos, WHITE, &mut |feature, count| {
         mg += WEIGHTS[feature].0 * count;
@@ -196,4 +194,19 @@ pub fn evaluate(pos: &Position) -> i32 {
     } else {
         -score
     }
+}
+
+/// The evaluation in centipawns for the side to move. A network replaces
+/// the hand-written evaluation, adds a residual correction to it, or blends
+/// with it, as its file says; without one the hand-written evaluation is
+/// used. See `nnue::Mode`.
+pub fn evaluate(pos: &Position) -> i32 {
+    if let Some(network_score) = pos.network_eval() {
+        let network = crate::nnue::network().expect("a network score needs an installed network");
+        if network.mode == crate::nnue::Mode::Replace {
+            return network_score;
+        }
+        return network.combine(network_score, hand_eval(pos));
+    }
+    hand_eval(pos)
 }

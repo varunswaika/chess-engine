@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use chess::bitboard::{BLACK, KING, KNIGHT, PAWN, QUEEN, WHITE};
-use chess::nnue::{install, Network, HIDDEN, INPUTS};
+use chess::nnue::{install, Mode, Network, HIDDEN, INPUTS};
 use chess::notation::find_move;
 use chess::position::Position;
 
@@ -26,6 +26,8 @@ fn random_network(hidden: usize, mut seed: u64) -> Network {
         output_weights,
         output_bias: 1234,
         scale: 400,
+        mode: Mode::Replace,
+        alpha_milli: 1000,
     }
 }
 
@@ -139,4 +141,45 @@ fn networks_round_trip_at_each_width() {
         assert!(Network::from_bytes(&too_wide).is_err());
         assert!(Network::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     }
+}
+
+#[test]
+fn hybrid_networks_round_trip_and_combine() {
+    for (mode, alpha_milli, expected) in
+        [(Mode::Residual, 600, 35 + 120 * 600 / 1000), (Mode::Blend, 500, ((1000 - 500) * 35 + 500 * 120) / 1000)]
+    {
+        let mut network = random_network(64, 7);
+        network.mode = mode;
+        network.alpha_milli = alpha_milli;
+        let bytes = network.to_bytes();
+        assert_eq!(&bytes[..4], b"CRES");
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 64);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 400);
+        let expected_code = match mode {
+            Mode::Residual => 1,
+            Mode::Blend => 2,
+            _ => unreachable!(),
+        };
+        assert_eq!(i32::from_le_bytes(bytes[12..16].try_into().unwrap()), expected_code);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), alpha_milli);
+        let expected_len = 20 + 2 * (INPUTS * 64 + 64 + 128) + 4;
+        assert_eq!(bytes.len(), expected_len);
+
+        let loaded = Network::from_bytes(&bytes).expect("the hybrid network loads back");
+        assert_eq!(loaded.mode, mode);
+        assert_eq!(loaded.alpha_milli, alpha_milli);
+        assert_eq!(loaded.to_bytes(), bytes);
+        assert_eq!(loaded.combine(120, 35), expected);
+    }
+
+    let mut network = random_network(64, 7);
+    network.mode = Mode::Residual;
+    network.alpha_milli = 500;
+    let bytes = network.to_bytes();
+    let mut bad_mode = bytes.clone();
+    bad_mode[12..16].copy_from_slice(&9i32.to_le_bytes());
+    assert!(Network::from_bytes(&bad_mode).is_err());
+    let mut bad_alpha = bytes;
+    bad_alpha[16..20].copy_from_slice(&1001i32.to_le_bytes());
+    assert!(Network::from_bytes(&bad_alpha).is_err());
 }

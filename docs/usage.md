@@ -53,6 +53,7 @@ Counting positions and timing the search from the command line:
 npm run perft -- 5
 npm run perft -- 4 "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 engine/target/release/uci bench 14
+engine/target/release/uci bench 14 --eval net.bin
 engine/target/release/uci explain 8 "<fen>"
 ```
 
@@ -88,6 +89,11 @@ either. `--book` takes an EPD or PGN opening book; `8moves_v3.pgn` gives balance
 `UHO_Lichess_4852_v1.epd` more varied ones. `--depth` sets a depth limit in place of (if
 `--nodes` is omitted) or alongside the node budget; `--min-ply` skips early positions and
 `--max-score` drops positions whose score is far from level.
+
+`train --mode replace` (the default) writes a `CNN1` network that replaces the hand-written
+evaluation. `--mode residual --alpha F` writes a `CRES` network trained on the logit correction
+to the hand-written evaluation, and `--mode blend --alpha F` blends the two at inference;
+`--stride N` and `--max-positions N` bound a run. All load with `setoption name EvalFile`.
 
 ## Tests
 
