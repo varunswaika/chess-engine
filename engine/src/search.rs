@@ -145,6 +145,7 @@ impl Searcher {
         self.can_abort = false;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history.iter_mut().for_each(|h| *h /= 2);
+        self.tt.new_search();
 
         let mut root = MoveList::new();
         generate(pos, &mut root, false);
@@ -336,16 +337,10 @@ impl Searcher {
         if let Some(entry) = entry {
             tt_move = entry.best;
             if !pv_node && entry.depth as i32 >= depth {
-                // Mate scores are stored relative to the node, not the root.
-                let mut score = entry.score as i32;
-                if score >= MATE_BOUND {
-                    score -= ply as i32;
-                } else if score <= -MATE_BOUND {
-                    score += ply as i32;
-                }
-                if entry.bound == EXACT
-                    || (entry.bound == LOWER && score >= beta)
-                    || (entry.bound == UPPER && score <= alpha)
+                let score = score_from_tt(entry.score as i32, ply);
+                if entry.bound() == EXACT
+                    || (entry.bound() == LOWER && score >= beta)
+                    || (entry.bound() == UPPER && score <= alpha)
                 {
                     return score;
                 }
@@ -368,7 +363,7 @@ impl Searcher {
         let static_eval = match entry {
             Some(entry) if !in_check && (entry.score as i32).abs() < MATE_BOUND => {
                 let score = entry.score as i32;
-                let fits = match entry.bound {
+                let fits = match entry.bound() {
                     LOWER => score > static_eval,
                     UPPER => score < static_eval,
                     _ => true,
@@ -523,12 +518,7 @@ impl Searcher {
             }
         }
 
-        let mut stored = best;
-        if stored >= MATE_BOUND {
-            stored += ply as i32;
-        } else if stored <= -MATE_BOUND {
-            stored -= ply as i32;
-        }
+        let stored = score_to_tt(best, ply);
         let bound = if best <= original_alpha {
             UPPER
         } else if best >= beta {
@@ -540,7 +530,7 @@ impl Searcher {
         // displace a move the table already trusts.
         let table_move = if bound == UPPER { Move::NONE } else { best_move };
         let eval = if in_check { 0 } else { raw_eval };
-        self.tt.store(pos.hash, table_move, stored, eval, depth, bound);
+        self.tt.store(pos.hash, table_move, stored, eval, depth, bound, pv_node);
 
         // Learn how far the evaluation was from the result, when the result
         // is about the position itself (not a capture) and its bound says
@@ -693,4 +683,45 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     moves.swap(i, best);
     scores.swap(i, best);
     moves[i]
+}
+
+/// Mate scores are stored relative to the node, not the root.
+#[inline]
+fn score_to_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score + ply as i32
+    } else if score <= -MATE_BOUND {
+        score - ply as i32
+    } else {
+        score
+    }
+}
+
+#[inline]
+fn score_from_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score - ply as i32
+    } else if score <= -MATE_BOUND {
+        score + ply as i32
+    } else {
+        score
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mate_scores_round_trip_through_the_table() {
+        assert_eq!(score_to_tt(MATE - 3, 2), MATE - 1);
+        assert_eq!(score_from_tt(MATE - 1, 2), MATE - 3);
+        assert_eq!(score_to_tt(-MATE + 5, 4), -MATE + 1);
+        assert_eq!(score_from_tt(-MATE + 1, 4), -MATE + 5);
+        for ply in 0..MAX_PLY {
+            for score in [0, 300, -300, MATE_BOUND - 1, -MATE_BOUND + 1, MATE - 1, -MATE + 1] {
+                assert_eq!(score_from_tt(score_to_tt(score, ply), ply), score);
+            }
+        }
+    }
 }
