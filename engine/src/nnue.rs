@@ -229,15 +229,15 @@ impl Network {
     #[inline]
     pub fn evaluate(&self, accumulator: &[i16], side: usize) -> i32 {
         let hidden = self.hidden();
-        let mut sum = 0i128;
+        let mut sum = 0i64;
         let weights = &self.output_weights[..2 * hidden];
         for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
             let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
             for (a, w) in half.iter().zip(weights) {
-                sum += (*a as i32).clamp(0, QA) as i128 * *w as i128;
+                sum += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
             }
         }
-        let score = (sum + self.output_bias as i128) * self.scale as i128 / (QA * QB) as i128;
+        let score = (sum as i128 + self.output_bias as i128) * self.scale as i128 / (QA * QB) as i128;
         let bound = MATE_BOUND as i128 - 1;
         score.clamp(-bound, bound) as i32
     }
