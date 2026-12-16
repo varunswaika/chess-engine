@@ -3,6 +3,10 @@
 //!   train --data FILE [FILE ...] --out net.bin [--epochs 30] [--rate 0.001]
 //!         [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]
 //!
+//! Files ending in `.bin` are read as 32-byte bulletformat records, which
+//! `datagen --binary` writes; any other file is read as `FEN;score;result`
+//! lines.
+//!
 //! For each position the target is a blend of the game's result and the
 //! search score squashed to a winning chance, both from the side to move's
 //! point of view: lambda * result + (1 - lambda) * sigmoid(score / scale).
@@ -14,7 +18,7 @@
 //! about 3.2 GB.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::thread;
 
 use chess::bitboard::*;
@@ -138,6 +142,57 @@ fn quantise(w: &[f32], scale: i32) -> Network {
     network
 }
 
+/// One 32-byte bulletformat record, from the side to move's point of view:
+/// the board is already turned so that the side to move is White, so the
+/// sample is stored with `side = WHITE` and the same feature inputs.
+fn bullet_sample(record: &[u8], lambda: f32, scale: f32) -> Option<Sample> {
+    let occupied = u64::from_le_bytes(record[0..8].try_into().ok()?);
+    if occupied.count_ones() > 32 || record[26] > 2 {
+        return None;
+    }
+    let mut pieces = [0u8; 16];
+    for i in 0..occupied.count_ones() as usize {
+        let nibble = (record[8 + i / 2] >> (4 * (i % 2))) & 15;
+        let piece = (nibble & 7) as usize;
+        if piece >= 6 {
+            return None;
+        }
+        let colour = ((nibble >> 3) & 1) as usize;
+        pieces[i / 2] |= ((colour * 6 + piece) as u8) << (4 * (i % 2));
+    }
+    let score = i16::from_le_bytes([record[24], record[25]]) as f32;
+    let result = record[26] as f32 / 2.0;
+    let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale);
+    Some(Sample { occupied, pieces, target, side: WHITE as u8 })
+}
+
+fn read_bullet(path: &str, lambda: f32, scale: f32) -> Vec<Sample> {
+    let file = fs::File::open(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut samples = Vec::new();
+    let mut buffer = vec![0u8; 32 * 8192];
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let n = reader.read(&mut buffer[filled..]).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let whole = filled - filled % 32;
+        for record in buffer[..whole].as_chunks::<32>().0 {
+            if let Some(sample) = bullet_sample(record, lambda, scale) {
+                samples.push(sample);
+            }
+        }
+        if filled < buffer.len() {
+            break;
+        }
+    }
+    samples
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -159,6 +214,10 @@ fn main() {
 
     let mut samples = Vec::new();
     for file in files {
+        if file.to_ascii_lowercase().ends_with(".bin") {
+            samples.extend(read_bullet(file, lambda, scale as f32));
+            continue;
+        }
         let reader = BufReader::new(fs::File::open(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}")));
         for line in reader.lines().map_while(Result::ok) {
             let mut parts = line.split(';');
@@ -241,4 +300,30 @@ fn main() {
     let network = quantise(&w, scale);
     fs::write(&out, network.to_bytes()).unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
     println!("wrote {out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bullet_record_decodes_to_the_same_sample() {
+        let fen = "4k3/8/8/8/8/8/8/4K3 w - - 0 1";
+        let pos = Position::from_fen(fen).unwrap();
+        let mut record = [0u8; 32];
+        let occ = (1u64 << 4) | (1u64 << 60);
+        record[0..8].copy_from_slice(&occ.to_le_bytes());
+        record[8] = 5 | (13 << 4); // our king on e1, their king on e8
+        record[24..26].copy_from_slice(&100i16.to_le_bytes());
+        record[26] = 2;
+        let sample = bullet_sample(&record, 0.5, 400.0).unwrap();
+        let expected = Sample::new(&pos, 0.5 + 0.5 * sigmoid(100.0 / 400.0));
+        assert_eq!(sample.occupied, expected.occupied);
+        assert_eq!(sample.pieces, expected.pieces);
+        assert_eq!(sample.side, WHITE as u8);
+        assert!((sample.target - expected.target).abs() < 1e-6);
+        let (inputs, n) = sample.inputs();
+        let (expected_inputs, expected_n) = expected.inputs();
+        assert_eq!((inputs, n), (expected_inputs, expected_n));
+    }
 }

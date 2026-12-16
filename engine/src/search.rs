@@ -77,6 +77,10 @@ pub struct Searcher {
     pv: Vec<[Move; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
     reductions: Vec<i32>,
+    /// One move list and score array per ply, reused so that no node
+    /// zeroes them.
+    moves: Vec<MoveList>,
+    scores: Vec<[i32; 256]>,
     nodes: u64,
     node_limit: u64,
     deadline: f64,
@@ -111,6 +115,8 @@ impl Searcher {
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             reductions,
+            moves: (0..MAX_PLY).map(|_| MoveList::new()).collect(),
+            scores: vec![[0i32; 256]; MAX_PLY],
             nodes: 0,
             node_limit: u64::MAX,
             deadline: f64::INFINITY,
@@ -137,6 +143,21 @@ impl Searcher {
     /// Finds the best move for the side to move. `on_info` is called after
     /// each finished iteration.
     pub fn search(&mut self, pos: &mut Position, limits: &Limits, on_info: &mut dyn FnMut(&Info)) -> Outcome {
+        self.search_inner(pos, limits, Some(on_info))
+    }
+
+    /// Finds the best move and score without copying the line or calling
+    /// `on_info`. For self-play and data generation.
+    pub fn search_move(&mut self, pos: &mut Position, limits: &Limits) -> Outcome {
+        self.search_inner(pos, limits, None)
+    }
+
+    fn search_inner(
+        &mut self,
+        pos: &mut Position,
+        limits: &Limits,
+        mut on_info: Option<&mut dyn FnMut(&Info)>,
+    ) -> Outcome {
         let start = now_ms();
         self.deadline = limits.move_time.map_or(f64::INFINITY, |t| start + t);
         self.node_limit = limits.nodes.unwrap_or(u64::MAX);
@@ -174,8 +195,10 @@ impl Searcher {
             info.depth = depth;
             info.nodes = self.nodes;
             info.time = now_ms() - start;
-            info.pv = self.pv[0][..self.pv_len[0]].to_vec();
-            on_info(&info);
+            if let Some(on_info) = on_info.as_deref_mut() {
+                info.pv = self.pv[0][..self.pv_len[0]].to_vec();
+                on_info(&info);
+            }
             // The first iteration always completes, so there is always a move.
             self.can_abort = true;
 
@@ -263,18 +286,6 @@ impl Searcher {
         })
     }
 
-    /// History and continuation history together: the order of quiet moves.
-    #[inline]
-    fn quiet_score(&self, pos: &Position, m: Move, ply: usize) -> i32 {
-        let mut score = self.history[Self::history_index(pos.side, m)];
-        for (table, slot) in self.continuation.iter().zip(self.continuation_slots(pos, m, ply)) {
-            if let Some(slot) = slot {
-                score += table[slot];
-            }
-        }
-        score
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
@@ -324,7 +335,7 @@ impl Searcher {
         }
 
         self.nodes += 1;
-        if self.nodes & 1023 == 0 {
+        if self.nodes >= self.node_limit || self.nodes & 1023 == 0 {
             self.check_limits();
         }
         if self.aborted {
@@ -410,13 +421,27 @@ impl Searcher {
             depth -= 1;
         }
 
-        let mut list = MoveList::new();
-        generate(pos, &mut list, false);
-        if list.is_empty() {
+        self.moves[ply].clear();
+        generate(pos, &mut self.moves[ply], false);
+        let list_len = self.moves[ply].len();
+        if list_len == 0 {
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
-        let mut scores = [0i32; 256];
-        self.score_moves(pos, &list, &mut scores, tt_move, ply);
+        {
+            let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
+            score_moves(
+                pos,
+                &self.moves[ply],
+                &mut self.scores[ply],
+                tt_move,
+                ply,
+                self.killers[ply],
+                counter,
+                &self.history,
+                &self.continuation,
+                &self.played,
+            );
+        }
 
         let side = pos.side;
         let original_alpha = alpha;
@@ -427,8 +452,8 @@ impl Searcher {
         let mut quiets = [Move::NONE; 64];
         let mut quiet_count = 0;
 
-        for i in 0..list.len() {
-            let m = pick_next(list.as_mut_slice(), &mut scores, i);
+        for i in 0..list_len {
+            let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
             let quiet = m.is_quiet();
             if quiet && skip_quiets {
                 continue;
@@ -473,7 +498,7 @@ impl Searcher {
                     reduction -= pv_node as i32;
                     reduction += !improving as i32;
                     reduction -= self.history[Self::history_index(side, m)] / (HISTORY_MAX / 2);
-                    reduction -= (scores[i] >= KILLER_SCORE - 1) as i32;
+                    reduction -= (self.scores[ply][i] >= KILLER_SCORE - 1) as i32;
                     // Where a cutoff is expected, a late quiet move is
                     // unlikely to be the one that gives it.
                     reduction += cut_node as i32;
@@ -564,7 +589,7 @@ impl Searcher {
     /// never taken in the middle of an exchange.
     fn quiesce(&mut self, pos: &mut Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
-        if self.nodes & 1023 == 0 {
+        if self.nodes >= self.node_limit || self.nodes & 1023 == 0 {
             self.check_limits();
         }
         if self.aborted {
@@ -585,12 +610,26 @@ impl Searcher {
             alpha = alpha.max(best);
         }
 
-        let mut list = MoveList::new();
-        generate(pos, &mut list, !in_check);
-        let mut scores = [0i32; 256];
-        self.score_moves(pos, &list, &mut scores, Move::NONE, ply);
-        for i in 0..list.len() {
-            let m = pick_next(list.as_mut_slice(), &mut scores, i);
+        self.moves[ply].clear();
+        generate(pos, &mut self.moves[ply], !in_check);
+        let list_len = self.moves[ply].len();
+        {
+            let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
+            score_moves(
+                pos,
+                &self.moves[ply],
+                &mut self.scores[ply],
+                Move::NONE,
+                ply,
+                self.killers[ply],
+                counter,
+                &self.history,
+                &self.continuation,
+                &self.played,
+            );
+        }
+        for i in 0..list_len {
+            let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
             // A capture that loses material will not rescue the position.
             if !in_check && !pos.see_at_least(m, 0) {
                 continue;
@@ -612,41 +651,6 @@ impl Searcher {
             }
         }
         best
-    }
-
-    /// Ordering: the table move, then captures that do not lose material by
-    /// most valuable victim and least valuable attacker, the killer moves of
-    /// this ply, the usual reply to the opponent's last move, quiet moves by
-    /// how often they have caused cutoffs (alone and after the last two moves
-    /// played), and last the losing captures.
-    fn score_moves(&self, pos: &Position, list: &MoveList, scores: &mut [i32; 256], tt_move: Move, ply: usize) {
-        let killers = self.killers[ply];
-        let counter = match ply.checked_sub(1).map(|p| self.played[p]) {
-            Some(index) if index != NO_COUNTER => self.counters[index / 64][index % 64],
-            _ => Move::NONE,
-        };
-        for (i, &m) in list.as_slice().iter().enumerate() {
-            scores[i] = if m == tt_move {
-                TT_MOVE_SCORE
-            } else if !m.is_quiet() {
-                // An en passant victim is not on the target square.
-                let victim = if m.is_capture() { (pos.board[m.to()] as usize % 6) as i32 + 1 } else { 0 };
-                let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
-                if !pos.see_at_least(m, 0) {
-                    gain - CAPTURE_SCORE
-                } else {
-                    gain + CAPTURE_SCORE
-                }
-            } else if m == killers[0] {
-                KILLER_SCORE + 1
-            } else if m == killers[1] {
-                KILLER_SCORE
-            } else if m == counter {
-                KILLER_SCORE - 1
-            } else {
-                self.quiet_score(pos, m, ply)
-            };
-        }
     }
 
     /// A quiet move caused a cutoff: remember it, and mark down the quiet
@@ -678,6 +682,78 @@ impl Searcher {
         for &other in failed {
             update(other, -bonus);
         }
+    }
+}
+
+/// The counter move of the move that led to this position.
+#[inline]
+fn counter_move(index: usize, counters: &[[Move; 64]; 12]) -> Move {
+    if index == NO_COUNTER {
+        Move::NONE
+    } else {
+        counters[index / 64][index % 64]
+    }
+}
+
+/// History and continuation history together: the order of quiet moves.
+#[inline]
+fn quiet_score(
+    pos: &Position,
+    m: Move,
+    ply: usize,
+    history: &[i32],
+    continuation: &[Vec<i32>; 2],
+    played: &[usize; MAX_PLY],
+) -> i32 {
+    let mut score = history[Searcher::history_index(pos.side, m)];
+    let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
+    for back in [1usize, 2] {
+        if let Some(index) = ply.checked_sub(back).map(|p| played[p]).filter(|&i| i != NO_COUNTER) {
+            score += continuation[back - 1][index * PIECE_TO + piece_to];
+        }
+    }
+    score
+}
+
+/// Ordering: the table move, then captures that do not lose material by
+/// most valuable victim and least valuable attacker, the killer moves of
+/// this ply, the usual reply to the opponent's last move, quiet moves by
+/// how often they have caused cutoffs (alone and after the last two moves
+/// played), and last the losing captures.
+#[allow(clippy::too_many_arguments)]
+fn score_moves(
+    pos: &Position,
+    list: &MoveList,
+    scores: &mut [i32; 256],
+    tt_move: Move,
+    ply: usize,
+    killers: [Move; 2],
+    counter: Move,
+    history: &[i32],
+    continuation: &[Vec<i32>; 2],
+    played: &[usize; MAX_PLY],
+) {
+    for (i, &m) in list.as_slice().iter().enumerate() {
+        scores[i] = if m == tt_move {
+            TT_MOVE_SCORE
+        } else if !m.is_quiet() {
+            // An en passant victim is not on the target square.
+            let victim = if m.is_capture() { (pos.board[m.to()] as usize % 6) as i32 + 1 } else { 0 };
+            let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
+            if !pos.see_at_least(m, 0) {
+                gain - CAPTURE_SCORE
+            } else {
+                gain + CAPTURE_SCORE
+            }
+        } else if m == killers[0] {
+            KILLER_SCORE + 1
+        } else if m == killers[1] {
+            KILLER_SCORE
+        } else if m == counter {
+            KILLER_SCORE - 1
+        } else {
+            quiet_score(pos, m, ply, history, continuation, played)
+        };
     }
 }
 

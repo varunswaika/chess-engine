@@ -70,6 +70,25 @@ Playing two UCI engines against each other, with an Elo difference and error bar
 engine/target/release/match --engine1 engine/target/release/uci --engine2 "some other engine" --games 200 --tc 1+0.01
 ```
 
+## Training data
+
+Self-play positions for tuning and the network trainer:
+
+```
+engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --nodes 5000 --seed 1
+engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --nodes 5000 \
+  --book "$HOME/.cache/chess-engine/tools/8moves_v3.pgn" --min-ply 16
+engine/target/release/datagen --out data/pos --threads 8 --seconds 600 --binary
+engine/target/release/train --data data/pos.0 data/pos.1 --out net.bin
+```
+
+Text files (`PREFIX.THREAD`) hold `FEN;score;result` lines with White-relative centipawns and
+result; `--binary` writes 32-byte bulletformat records to `PREFIX.THREAD.bin`, and `train` reads
+either. `--book` takes an EPD or PGN opening book; `8moves_v3.pgn` gives balanced openings and
+`UHO_Lichess_4852_v1.epd` more varied ones. `--depth` sets a depth limit in place of (if
+`--nodes` is omitted) or alongside the node budget; `--min-ply` skips early positions and
+`--max-score` drops positions whose score is far from level.
+
 ## Tests
 
 The tests are few on purpose. The move generator is checked against the published node counts
