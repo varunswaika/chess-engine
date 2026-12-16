@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use chess::book::{encode_move, Book, BookMove, BookPosition};
+use chess::notation::find_move;
 use chess::position::Position;
 
 struct Engine {
@@ -110,6 +112,148 @@ fn malformed_commands_and_tiny_go_return_legal_moves() {
     let reply = engine.wait_for("bestmove");
     assert!(chess::notation::find_move(&Position::start(), reply.trim_start_matches("bestmove ")).is_some());
     engine.end();
+}
+
+#[test]
+fn book_option_returns_a_legal_move_at_once_and_falls_back_to_search() {
+    let start = Position::start();
+    let e4 = find_move(&start, "e2e4").unwrap();
+    let d4 = find_move(&start, "d2d4").unwrap();
+    let after_e4 = chess::uci::parse_position(&["startpos", "moves", "e2e4"]).unwrap();
+    let mut positions = vec![
+        BookPosition::from_moves(
+            start.hash,
+            vec![
+                BookMove { raw: encode_move(d4), weight: 1, count: 1 },
+                BookMove { raw: encode_move(e4), weight: 5, count: 2 },
+            ],
+        ),
+        // An entry that is illegal after 1.e4 must be skipped, not played.
+        BookPosition::from_moves(after_e4.hash, vec![BookMove { raw: encode_move(e4), weight: 7, count: 1 }]),
+    ];
+    positions.sort_by_key(|p| p.key);
+    let book = Book::from_positions(positions).unwrap();
+    let path = std::env::temp_dir().join(format!("uci-book-hit-{}.cbk", std::process::id()));
+    book.save(&path).unwrap();
+
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    assert!(engine.lines.iter().any(|l| l == "option name BookFile type string default <empty>"));
+    assert!(engine.lines.iter().any(|l| l == "option name BookDepth type spin default 16 min 0 max 64"));
+    assert!(engine.lines.iter().any(|l| l == "option name BookRandom type spin default 0 min 0 max 100"));
+
+    engine.send(&format!("setoption name BookFile value {}", path.display()));
+    engine.send("isready");
+    engine.wait_for("readyok");
+    assert!(engine.lines.iter().any(|l| l.contains("book") && l.contains("loaded")));
+
+    engine.send("position startpos");
+    let started = Instant::now();
+    engine.send("go movetime 5000");
+    let reply = engine.wait_for("bestmove");
+    assert_eq!(reply, "bestmove e2e4");
+    assert!(started.elapsed().as_millis() < 1000, "book move took {:?}", started.elapsed());
+    assert!(engine.lines.iter().any(|l| l == "info string book move e2e4"));
+    let book_lines = |engine: &Engine| engine.lines.iter().filter(|l| l.contains("info string book move")).count();
+    assert_eq!(book_lines(&engine), 1);
+
+    // The only book move for the position after 1.e4 is illegal, so the
+    // engine searches and returns a legal move.
+    engine.send("position startpos moves e2e4");
+    engine.send("go nodes 50");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&after_e4, reply.trim_start_matches("bestmove ")).is_some());
+    assert_eq!(book_lines(&engine), 1);
+
+    // No entry for this position: same fallback.
+    engine.send("position startpos moves e2e4 e7e5");
+    engine.send("go nodes 50");
+    let reply = engine.wait_for("bestmove");
+    let pos = chess::uci::parse_position(&["startpos", "moves", "e2e4", "e7e5"]).unwrap();
+    assert!(find_move(&pos, reply.trim_start_matches("bestmove ")).is_some());
+    assert_eq!(book_lines(&engine), 1);
+
+    // BookDepth 0 turns the book off without unloading it.
+    engine.send("setoption name BookDepth value 0");
+    engine.send("position startpos");
+    engine.send("go depth 1");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some());
+    assert_eq!(book_lines(&engine), 1);
+
+    // The book stays loaded across ucinewgame.
+    engine.send("setoption name BookDepth value 16");
+    engine.send("ucinewgame");
+    engine.send("isready");
+    engine.wait_for("readyok");
+    engine.send("position startpos");
+    engine.send("go movetime 5000");
+    assert_eq!(engine.wait_for("bestmove"), "bestmove e2e4");
+    assert_eq!(book_lines(&engine), 2);
+
+    // And unloads with <empty>.
+    engine.send("setoption name BookFile value <empty>");
+    engine.send("position startpos");
+    engine.send("go depth 1");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some());
+    assert_eq!(book_lines(&engine), 2);
+
+    engine.send("quit");
+    engine.end();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn bad_book_files_and_illegal_entries_fall_back_to_search() {
+    let start = Position::start();
+    let bad_path = std::env::temp_dir().join(format!("uci-book-bad-{}.cbk", std::process::id()));
+    std::fs::write(&bad_path, b"not a book").unwrap();
+    let illegal_path = std::env::temp_dir().join(format!("uci-book-illegal-{}.cbk", std::process::id()));
+
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    engine.send("setoption name BookFile value /no/such/book.cbk");
+    engine.send("isready");
+    engine.wait_for("readyok");
+    assert!(engine.lines.iter().any(|l| l.contains("cannot use book")));
+    engine.send("position startpos");
+    engine.send("go nodes 50");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some());
+    assert!(!engine.lines.iter().any(|l| l.contains("book move")));
+
+    engine.send(&format!("setoption name BookFile value {}", bad_path.display()));
+    engine.send("isready");
+    engine.wait_for("readyok");
+    engine.send("position startpos");
+    engine.send("go nodes 50");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some());
+
+    // A syntactically valid book entry whose move is illegal in the position.
+    let illegal_book = Book::from_positions(vec![BookPosition::from_moves(
+        start.hash,
+        vec![BookMove { raw: 12 | (36 << 6), weight: 100, count: 1 }],
+    )])
+    .unwrap();
+    illegal_book.save(&illegal_path).unwrap();
+    engine.send(&format!("setoption name BookFile value {}", illegal_path.display()));
+    engine.send("setoption name BookRandom value 100");
+    engine.send("isready");
+    engine.wait_for("readyok");
+    engine.send("position startpos");
+    engine.send("go nodes 50");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some());
+    assert!(!engine.lines.iter().any(|l| l.contains("book move")));
+
+    engine.send("quit");
+    engine.end();
+    std::fs::remove_file(bad_path).unwrap();
+    std::fs::remove_file(illegal_path).unwrap();
 }
 
 #[test]

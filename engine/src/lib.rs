@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod bitboard;
+pub mod book;
 pub mod clock;
 pub mod eval;
 pub mod explain;

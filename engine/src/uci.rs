@@ -310,6 +310,7 @@ pub use program::{bench, run};
 #[cfg(not(target_arch = "wasm32"))]
 mod program {
     use super::*;
+    use crate::book::Book;
     use crate::clock::now_ms;
     use crate::explain::{explain, explain_text};
     use crate::movegen::perft;
@@ -318,9 +319,11 @@ mod program {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const DEFAULT_HASH: usize = 64;
+    const DEFAULT_BOOK_DEPTH: usize = 16;
+    const MAX_BOOK_DEPTH: usize = 64;
 
     const BENCH_POSITIONS: [&str; 8] = [
         START_FEN,
@@ -348,7 +351,14 @@ mod program {
         (nodes, time)
     }
 
-    fn set_option(searcher: &mut Searcher, name: &str, value: &str) {
+    fn set_option(
+        searcher: &mut Searcher,
+        book: &mut Option<Book>,
+        book_depth: &mut usize,
+        book_random: &mut u8,
+        name: &str,
+        value: &str,
+    ) {
         if name.eq_ignore_ascii_case("hash") {
             searcher.resize(value.parse().unwrap_or(DEFAULT_HASH).clamp(1, 4096));
         } else if name.eq_ignore_ascii_case("evalfile") {
@@ -358,7 +368,43 @@ mod program {
                 Ok(()) => println!("info string network {value} installed"),
                 Err(error) => println!("info string cannot use network {value}: {error}"),
             }
+        } else if name.eq_ignore_ascii_case("bookfile") {
+            if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
+                *book = None;
+            } else {
+                match Book::load(std::path::Path::new(value)) {
+                    Ok(loaded) => {
+                        println!(
+                            "info string book {value} loaded: {} positions, {} moves",
+                            loaded.len(),
+                            loaded.move_count()
+                        );
+                        *book = Some(loaded);
+                    }
+                    Err(error) => {
+                        *book = None;
+                        println!("info string cannot use book {value}: {error}");
+                    }
+                }
+            }
+        } else if name.eq_ignore_ascii_case("bookdepth") {
+            if let Ok(depth) = value.trim().parse::<usize>() {
+                *book_depth = depth.min(MAX_BOOK_DEPTH);
+            }
+        } else if name.eq_ignore_ascii_case("bookrandom") {
+            if let Ok(percent) = value.trim().parse::<u32>() {
+                *book_random = percent.min(100) as u8;
+            }
         }
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
     }
 
     /// Runs the engine on standard input and output until `quit` or the
@@ -370,6 +416,13 @@ mod program {
         let mut worker: Option<JoinHandle<()>> = None;
         let mut infinite = false;
         let searching = Arc::new(AtomicBool::new(false));
+        let mut book: Option<Book> = None;
+        let mut book_depth = DEFAULT_BOOK_DEPTH;
+        let mut book_random: u8 = 0;
+        let mut rng_state =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+                ^ (std::process::id() as u64).rotate_left(32);
+        rng_state |= 1;
 
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
@@ -390,6 +443,9 @@ mod program {
                     println!("id author {ENGINE_AUTHOR}");
                     println!("option name Hash type spin default {DEFAULT_HASH} min 1 max 4096");
                     println!("option name EvalFile type string default <empty>");
+                    println!("option name BookFile type string default <empty>");
+                    println!("option name BookDepth type spin default {DEFAULT_BOOK_DEPTH} min 0 max {MAX_BOOK_DEPTH}");
+                    println!("option name BookRandom type spin default 0 min 0 max 100");
                     println!("uciok");
                 }
                 "isready" => println!("readyok"),
@@ -407,7 +463,14 @@ mod program {
                     let value_at = tokens.iter().position(|&t| t == "value").unwrap_or(tokens.len());
                     let name = tokens.get(2..value_at).unwrap_or(&[]).join(" ");
                     let value = tokens.get(value_at + 1..).unwrap_or(&[]).join(" ");
-                    set_option(&mut searcher.lock().expect("searcher lock"), &name, &value);
+                    set_option(
+                        &mut searcher.lock().expect("searcher lock"),
+                        &mut book,
+                        &mut book_depth,
+                        &mut book_random,
+                        &name,
+                        &value,
+                    );
                 }
                 "go" if busy => println!("info string search already running"),
                 "go" if tokens.get(1) == Some(&"perft") => {
@@ -416,6 +479,16 @@ mod program {
                 }
                 "go" => {
                     let go = parse_go(&tokens[1..]);
+                    if let Some(book) = book.as_ref() {
+                        let mut random = || next_random(&mut rng_state);
+                        if let Some(mv) = book.probe(&pos, book_depth, book_random, &mut random) {
+                            let text = move_to_uci(mv);
+                            println!("info string book move {text}");
+                            println!("bestmove {text}");
+                            infinite = false;
+                            continue;
+                        }
+                    }
                     let limits = search_limits(&go, pos.side);
                     let bounded = limits.depth.is_some() || limits.nodes.is_some() || limits.move_time.is_some();
                     let wait_for_stop = go.infinite || !bounded;

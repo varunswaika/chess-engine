@@ -43,9 +43,27 @@ cargo build --release --manifest-path engine/Cargo.toml
 engine/target/release/uci
 ```
 
-Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash`, `position`, `go` (`depth`,
-`nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`, `infinite`, `perft`), `stop`,
-`quit`.
+Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash|EvalFile|BookFile|BookDepth|BookRandom`,
+`position`, `go` (`depth`, `nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`,
+`infinite`, `perft`), `stop`, `quit`.
+
+## Opening book
+
+Off unless `BookFile` is set. A book is built with `bookgen` and loaded with a UCI option:
+
+```
+engine/target/release/bookgen --out book.cbk --random 4 --seed 1 --plies 6 --nodes 2000 --max-entries 64
+engine/target/release/uci
+setoption name BookFile value book.cbk
+setoption name BookDepth value 16
+setoption name BookRandom value 0
+```
+
+`BookDepth` is the deepest book ply (default 16, 0 disables); `BookRandom` is the percent chance
+of a weighted random book move (default 0). Book moves are checked for legality and returned
+without searching; a miss falls back to the search. The CBK1 format, generator options, expected
+benefit, limitations and benchmark/licensing notes are in
+[docs/opening-book.md](opening-book.md).
 
 Counting positions and timing the search from the command line:
 
