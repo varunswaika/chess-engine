@@ -11,6 +11,7 @@ use crate::clock::now_ms;
 use crate::eval::evaluate;
 use crate::movegen::{generate, MoveList};
 use crate::position::{Move, Position, SEE_VALUE};
+use crate::tablebase::Tablebases;
 use crate::tt::{Entry, Table, EXACT, LOWER, UPPER};
 
 pub const MATE: i32 = 32000;
@@ -131,6 +132,10 @@ pub struct Searcher {
     iteration_depth: i32,
     /// Double extensions on the path to each ply, to stop search explosion.
     double_extensions: [i32; MAX_PLY],
+    /// Loaded endgame tables; empty unless a path is set.
+    tablebases: Tablebases,
+    /// When non-empty, only these legal moves are searched at the root.
+    root_filter: MoveList,
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -224,11 +229,26 @@ impl Searcher {
             completed_depth: 0,
             iteration_depth: 0,
             double_extensions: [0; MAX_PLY],
+            tablebases: Tablebases::default(),
+            root_filter: MoveList::new(),
         }
     }
 
     pub fn resize(&mut self, hash_megabytes: usize) {
         self.tt = Table::new(hash_megabytes);
+    }
+
+    /// Load or clear the Syzygy tablebases.
+    pub fn set_syzygy_path(&mut self, path: &str) -> Result<String, String> {
+        self.tablebases.set_path(path)
+    }
+
+    pub fn set_syzygy_limit(&mut self, limit: usize) {
+        self.tablebases.set_limit(limit);
+    }
+
+    pub fn set_syzygy_rule50(&mut self, on: bool) {
+        self.tablebases.set_rule50(on);
     }
 
     /// Forgets everything learned in earlier searches.
@@ -282,6 +302,7 @@ impl Searcher {
         self.piece_history.iter_mut().for_each(|h| *h /= 2);
         self.tt.new_search();
         self.root_best = self.tt.probe(pos.hash).map_or(Move::NONE, |entry| entry.best);
+        self.root_filter.clear();
 
         let mut root = MoveList::new();
         generate(pos, &mut root, false);
@@ -294,7 +315,19 @@ impl Searcher {
             info.score = 0;
             return Outcome { best: Some(first), info };
         }
-        let mut best = first;
+        let mut tb_score: Option<i32> = None;
+        if let Some(probe) = self.tablebases.root_probe(pos, root.as_slice()) {
+            let ranks: Vec<i32> = probe.moves.iter().map(|m| m.rank).collect();
+            let mut index = 0;
+            root.retain(|_| {
+                let keep = ranks[index] == probe.best_rank;
+                index += 1;
+                keep
+            });
+            tb_score = Some(probe.best_score);
+            self.root_filter = root;
+        }
+        let mut best = root.as_slice()[0];
         let mut stable = 0;
         let mut recent_scores = [0i32; 4];
         let hard_time = limits.move_time.unwrap_or(f64::INFINITY);
@@ -329,7 +362,12 @@ impl Searcher {
             info.time = now_ms() - start;
             if let Some(on_info) = on_info.as_deref_mut() {
                 info.pv = self.pv[0][..self.pv_len[0]].to_vec();
+                let score = info.score;
+                if let Some(tb_score) = tb_score {
+                    info.score = tb_score;
+                }
                 on_info(&info);
+                info.score = score;
             }
             // The first iteration always completes, so there is always a move.
             self.can_abort = true;
@@ -365,6 +403,9 @@ impl Searcher {
             }
             recent_scores.rotate_right(1);
             recent_scores[0] = score;
+        }
+        if let Some(tb_score) = tb_score {
+            info.score = tb_score;
         }
         info.nodes = self.nodes;
         info.time = now_ms() - start;
@@ -669,6 +710,10 @@ impl Searcher {
 
         self.moves[ply].clear();
         generate(pos, &mut self.moves[ply], false);
+        if root && !self.root_filter.is_empty() {
+            let allowed = self.root_filter;
+            self.moves[ply].retain(|m| allowed.as_slice().contains(&m));
+        }
         let list_len = self.moves[ply].len();
         if list_len == 0 {
             return if in_check { -MATE + ply as i32 } else { 0 };
@@ -1371,6 +1416,7 @@ mod tests {
     use super::*;
     use crate::movegen::legal_moves;
     use crate::notation::find_move;
+    use crate::tablebase::{RawMove, Wdl, TB_WIN_SCORE};
 
     fn quiesce(fen: &str) -> i32 {
         let mut pos = Position::from_fen(fen).expect("a valid FEN");
@@ -1657,5 +1703,78 @@ mod tests {
         assert!(!record_eval(&mut evals, 1, 0, true));
         assert_eq!(evals[1], NO_EVAL);
         assert!(!record_eval(&mut evals, 3, 50, false));
+    }
+
+    #[test]
+    fn tablebase_root_filtering_keeps_only_the_best_rank_and_its_score() {
+        let mut pos = Position::from_fen("7k/8/8/8/8/8/8/KR6 w - - 0 1").unwrap();
+        let legal = legal_moves(&pos);
+        assert!(legal.len() > 2);
+        let chosen = legal.as_slice()[0];
+        let entries: Vec<(Move, RawMove)> = legal
+            .as_slice()
+            .iter()
+            .map(|&m| {
+                let raw =
+                    if m == chosen { RawMove { wdl: Wdl::Win, dtz: 5 } } else { RawMove { wdl: Wdl::Draw, dtz: 0 } };
+                (m, raw)
+            })
+            .collect();
+        let mut searcher = Searcher::new(4);
+        searcher.tablebases.set_mock(&pos, &entries, true);
+        let outcome = searcher.search_move(&mut pos, &Limits { depth: Some(1), ..Limits::default() });
+        assert_eq!(outcome.best, Some(chosen));
+        assert_eq!(outcome.info.score, TB_WIN_SCORE);
+        let pos2 = Position::from_fen("7k/8/8/8/8/8/8/KR6 w - - 0 1").unwrap();
+        let probe = searcher.tablebases.root_probe(&pos2, legal.as_slice()).unwrap();
+        assert_eq!(probe.best_moves().collect::<Vec<_>>(), vec![chosen]);
+    }
+
+    #[test]
+    fn tablebase_scores_cursed_wins_and_toggles_the_fifty_move_rule() {
+        let pos = Position::from_fen("7k/8/8/8/8/8/8/KR6 w - - 90 1").unwrap();
+        let legal = legal_moves(&pos);
+        let entries: Vec<(Move, RawMove)> =
+            legal.as_slice().iter().map(|&m| (m, RawMove { wdl: Wdl::CursedWin, dtz: 15 })).collect();
+        let mut tables = Tablebases::default();
+        tables.set_mock(&pos, &entries, true);
+        let probe = tables.root_probe(&pos, legal.as_slice()).unwrap();
+        assert_eq!(probe.best_score, 2);
+        tables.set_rule50(false);
+        assert!(!tables.use_rule50());
+        let probe = tables.root_probe(&pos, legal.as_slice()).unwrap();
+        assert_eq!(probe.best_score, TB_WIN_SCORE);
+
+        // With no DTZ table, WDL ranks decide.
+        tables.set_mock(&pos, &entries, false);
+        let probe = tables.root_probe(&pos, legal.as_slice()).unwrap();
+        assert_eq!(probe.best_score, TB_WIN_SCORE);
+        tables.set_rule50(true);
+        let probe = tables.root_probe(&pos, legal.as_slice()).unwrap();
+        assert_eq!(probe.best_score, 2);
+
+        // A limit of zero or a position with casting rights disables probing.
+        tables.set_limit(0);
+        assert!(tables.root_probe(&pos, legal.as_slice()).is_none());
+        tables.set_limit(7);
+        let castle = Position::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap();
+        let castle_moves = legal_moves(&castle);
+        assert!(tables.root_probe(&castle, castle_moves.as_slice()).is_none());
+    }
+
+    #[test]
+    fn tablebase_probe_fails_closed_on_an_incomplete_move_list() {
+        let pos = Position::from_fen("7k/8/8/8/8/8/8/KR6 w - - 0 1").unwrap();
+        let legal = legal_moves(&pos);
+        let mut tables = Tablebases::default();
+        let only_one = [(legal.as_slice()[0], RawMove { wdl: Wdl::Win, dtz: 1 })];
+        tables.set_mock(&pos, &only_one, true);
+        assert!(tables.root_probe(&pos, legal.as_slice()).is_none());
+        let entries: Vec<(Move, RawMove)> =
+            legal.as_slice().iter().map(|&m| (m, RawMove { wdl: Wdl::Draw, dtz: 0 })).collect();
+        tables.set_mock(&pos, &entries, true);
+        assert!(tables.root_probe(&pos, legal.as_slice()).is_some());
+        let other = Position::from_fen("4k3/8/8/8/8/8/8/4K2R w K - 0 1").unwrap();
+        assert!(tables.root_probe(&other, legal_moves(&other).as_slice()).is_none());
     }
 }

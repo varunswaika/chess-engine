@@ -395,6 +395,16 @@ mod program {
             if let Ok(percent) = value.trim().parse::<u32>() {
                 *book_random = percent.min(100) as u8;
             }
+        } else if name.eq_ignore_ascii_case("syzygypath") {
+            match searcher.set_syzygy_path(value) {
+                Ok(message) => println!("info string {message}"),
+                Err(error) => println!("info string {error}"),
+            }
+        } else if name.eq_ignore_ascii_case("syzygyprobelimit") {
+            searcher.set_syzygy_limit(value.parse().unwrap_or(7));
+        } else if name.eq_ignore_ascii_case("syzygy50moverule") {
+            let on = !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no");
+            searcher.set_syzygy_rule50(on);
         }
     }
 
@@ -446,6 +456,9 @@ mod program {
                     println!("option name BookFile type string default <empty>");
                     println!("option name BookDepth type spin default {DEFAULT_BOOK_DEPTH} min 0 max {MAX_BOOK_DEPTH}");
                     println!("option name BookRandom type spin default 0 min 0 max 100");
+                    println!("option name SyzygyPath type string default <empty>");
+                    println!("option name SyzygyProbeLimit type spin default 7 min 0 max 7");
+                    println!("option name Syzygy50MoveRule type check default true");
                     println!("uciok");
                 }
                 "isready" => println!("readyok"),

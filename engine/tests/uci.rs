@@ -50,6 +50,9 @@ fn handshake_a_mate_score_and_repetition_history_from_the_move_list() {
     let mut engine = Engine::start();
     engine.send("uci");
     engine.wait_for("uciok");
+    assert!(engine.lines.iter().any(|l| l == "option name SyzygyPath type string default <empty>"));
+    assert!(engine.lines.iter().any(|l| l == "option name SyzygyProbeLimit type spin default 7 min 0 max 7"));
+    assert!(engine.lines.iter().any(|l| l == "option name Syzygy50MoveRule type check default true"));
 
     engine.send("position fen 6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1");
     engine.send("go depth 4");
@@ -254,6 +257,46 @@ fn bad_book_files_and_illegal_entries_fall_back_to_search() {
     engine.end();
     std::fs::remove_file(bad_path).unwrap();
     std::fs::remove_file(illegal_path).unwrap();
+}
+
+#[test]
+fn unavailable_syzygy_path_reports_an_error_and_search_still_runs() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    engine.send("setoption name SyzygyPath value /no/such/chess-tablebase-directory");
+    let reply = engine.wait_for("info string");
+    assert!(reply.contains("tablebase"), "{reply}");
+    engine.send("setoption name SyzygyProbeLimit value 5");
+    engine.send("setoption name Syzygy50MoveRule value false");
+    engine.send("position fen 4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    engine.send("go depth 1");
+    let reply = engine.wait_for("bestmove");
+    let pos = chess::position::Position::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
+    assert!(chess::notation::find_move(&pos, reply.trim_start_matches("bestmove ")).is_some());
+    engine.send("setoption name SyzygyPath value <empty>");
+    let reply = engine.wait_for("info string");
+    assert!(reply.contains("disabled"), "{reply}");
+    engine.end();
+}
+
+#[cfg(feature = "syzygy")]
+#[test]
+fn syzygy_tables_filter_root_moves_through_uci() {
+    let path = format!("{}/tests/data/syzygy-3", env!("CARGO_MANIFEST_DIR"));
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    engine.send(&format!("setoption name SyzygyPath value {path}"));
+    let reply = engine.wait_for("info string");
+    assert!(reply.contains("syzygy tables loaded"), "{reply}");
+    engine.send("position fen 4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    engine.send("go depth 1");
+    let reply = engine.wait_for("bestmove");
+    assert_ne!(reply, "bestmove d1d7");
+    assert_ne!(reply, "bestmove d1d8");
+    assert!(engine.lines.iter().any(|l| l.contains("score cp 16000")), "{:?}", engine.lines);
+    engine.end();
 }
 
 #[test]

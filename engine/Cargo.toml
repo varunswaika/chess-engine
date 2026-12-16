@@ -10,6 +10,15 @@ publish = false
 # rlib for the programs and tests, cdylib for the WebAssembly build.
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = []
+# Optional Syzygy tablebase probing at the root; off by default so the
+# normal build has no dependencies and stays small for WebAssembly.
+syzygy = ["dep:pyrrhic-rs"]
+
+[dependencies]
+pyrrhic-rs = { version = "0.2.0", optional = true }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

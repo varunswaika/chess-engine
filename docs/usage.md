@@ -43,7 +43,7 @@ cargo build --release --manifest-path engine/Cargo.toml
 engine/target/release/uci
 ```
 
-Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash|EvalFile|BookFile|BookDepth|BookRandom`,
+Supported: `uci`, `isready`, `ucinewgame`, `setoption name Hash|EvalFile|BookFile|BookDepth|BookRandom|SyzygyPath|SyzygyProbeLimit|Syzygy50MoveRule`,
 `position`, `go` (`depth`, `nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`,
 `infinite`, `perft`), `stop`, `quit`. An optional CNN1/CNN2 network can be installed with
 `setoption name EvalFile value engine/nets/net-64.bin`; without one the hand-written evaluation is used.
@@ -65,6 +65,16 @@ of a weighted random book move (default 0). Book moves are checked for legality 
 without searching; a miss falls back to the search. The CBK1 format, generator options, expected
 benefit, limitations and benchmark/licensing notes are in
 [docs/opening-book.md](opening-book.md).
+
+## Endgame tablebases
+
+Tablebases are an optional build feature, then configured with `SyzygyPath`:
+
+```
+cargo build --release --manifest-path engine/Cargo.toml --features syzygy
+```
+
+[tablebases.md](tablebases.md) covers the table files, licences, sizes and options.
 
 Counting positions and timing the search from the command line:
 

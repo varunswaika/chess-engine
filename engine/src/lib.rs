@@ -1,6 +1,6 @@
-//! A chess engine. Nothing in the library touches files or the network;
-//! the UCI program, the match runner and the WebAssembly interface are thin
-//! layers over it.
+//! A chess engine. Nothing in the library touches files or the network
+//! except optional endgame tablebases once a path is set; the UCI program,
+//! the match runner and the WebAssembly interface are thin layers over it.
 
 #![deny(unsafe_code)]
 
@@ -15,6 +15,9 @@ pub mod nnue;
 pub mod notation;
 pub mod position;
 pub mod search;
+#[cfg(feature = "syzygy")]
+mod syzygy;
+pub mod tablebase;
 pub mod tt;
 pub mod uci;
 pub mod wasm;
