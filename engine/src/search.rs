@@ -1173,25 +1173,7 @@ impl Searcher {
         }
         let mut scores = [0i32; 256];
         let tt_move = entry.map_or(Move::NONE, |e| e.best);
-        let pawn_key = Self::pawn_key(pos);
-        let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
-        score_moves(
-            pos,
-            &list,
-            &mut scores,
-            tt_move,
-            ply,
-            self.killers[ply],
-            counter,
-            &self.history,
-            &self.piece_history,
-            &self.pawn_history,
-            pawn_key,
-            &self.capture_history,
-            &self.continuation,
-            &self.played,
-            Move::NONE,
-        );
+        score_captures(pos, &list, &mut scores, tt_move, &self.capture_history);
         // A probe should be able to gain the margin over the static
         // evaluation by material alone.
         let see_margin = threshold - static_eval;
@@ -1329,7 +1311,7 @@ impl Searcher {
         if !in_check && list_len == 0 && Self::stalemate(pos) {
             return 0;
         }
-        {
+        if in_check {
             let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
             score_moves(
                 pos,
@@ -1348,6 +1330,8 @@ impl Searcher {
                 &self.played,
                 Move::NONE,
             );
+        } else {
+            score_captures(pos, &self.moves[ply], &mut self.scores[ply], tt_move, &self.capture_history);
         }
         let see_threshold = -(pos.phase.clamp(0, 24) * QS_SEE_SLACK_PER_PHASE).min(QS_SEE_SLACK_MAX);
         let delta_enabled = !in_check && pos.phase > QS_DELTA_MIN_PHASE;
@@ -1560,6 +1544,7 @@ fn counter_move(index: usize, counters: &[[Move; 64]; 12]) -> Move {
 /// The node-constant parts of quiet move scoring.
 struct QuietScorer<'a> {
     side: usize,
+    side_base: usize,
     history: &'a [i16],
     piece_history: &'a [i16],
     pawn_history: &'a [i16],
@@ -1581,26 +1566,29 @@ impl<'a> QuietScorer<'a> {
         continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
         played: &[usize; MAX_PLY],
     ) -> QuietScorer<'a> {
+        let side = pos.side;
+        let side_base = side * 6 * 64;
         let mut continuation_bases = [None; CONTINUATION_PLIES];
         // Plies 1, 2, 4, 6, stopping at the root or a null move.
         if ply >= 1 && played[ply - 1] != NO_COUNTER {
-            continuation_bases[0] = Some(played[ply - 1] * PIECE_TO);
+            continuation_bases[0] = Some(played[ply - 1] * PIECE_TO + side_base);
             if ply >= 2 && played[ply - 2] != NO_COUNTER {
-                continuation_bases[1] = Some(played[ply - 2] * PIECE_TO);
+                continuation_bases[1] = Some(played[ply - 2] * PIECE_TO + side_base);
                 if ply >= 4 && played[ply - 3] != NO_COUNTER && played[ply - 4] != NO_COUNTER {
-                    continuation_bases[2] = Some(played[ply - 4] * PIECE_TO);
+                    continuation_bases[2] = Some(played[ply - 4] * PIECE_TO + side_base);
                     if ply >= 6 && played[ply - 5] != NO_COUNTER && played[ply - 6] != NO_COUNTER {
-                        continuation_bases[3] = Some(played[ply - 6] * PIECE_TO);
+                        continuation_bases[3] = Some(played[ply - 6] * PIECE_TO + side_base);
                     }
                 }
             }
         }
         QuietScorer {
-            side: pos.side,
+            side,
+            side_base,
             history,
             piece_history,
             pawn_history,
-            pawn_base: (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO,
+            pawn_base: (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + side_base,
             continuation,
             continuation_bases,
         }
@@ -1614,15 +1602,16 @@ impl<'a> QuietScorer<'a> {
         let piece = pos.board[m.from()] as usize;
         let to = m.to();
         debug_assert!(side < 2 && piece < 6 && to < 64);
-        let piece_to = (side * 6 + piece) * 64 + to;
+        let piece_to = piece * 64 + to;
         // SAFETY: a legal move starts on a piece square, and every history
         // table has one entry for each (side, piece, square) combination.
         let history_index = (side * 64 + m.from()) * 64 + to;
+        let piece_index = self.side_base + piece_to;
         let pawn_index = self.pawn_base + piece_to;
-        debug_assert!(history_index < self.history.len() && piece_to < self.piece_history.len());
+        debug_assert!(history_index < self.history.len() && piece_index < self.piece_history.len());
         debug_assert!(pawn_index < self.pawn_history.len());
         let mut score = 2 * unsafe { *self.history.get_unchecked(history_index) } as i32
-            + unsafe { *self.piece_history.get_unchecked(piece_to) } as i32
+            + unsafe { *self.piece_history.get_unchecked(piece_index) } as i32
             + 2 * unsafe { *self.pawn_history.get_unchecked(pawn_index) } as i32;
         if let Some(base) = self.continuation_bases[0] {
             let index = base + piece_to;
@@ -1724,27 +1713,7 @@ fn score_moves(
         } else if m == tt_move {
             TT_MOVE_SCORE
         } else if kind >= Move::CAPTURE {
-            let from = m.from();
-            let to = m.to();
-            let piece = pos.board[from] as usize;
-            let target = pos.board[to] as usize;
-            // An en passant victim is not on the target square.
-            let captured = if kind == Move::EN_PASSANT { PAWN } else { target };
-            let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
-            let gain = victim * 8 - piece as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
-            debug_assert!(pos.side < 2 && piece < 6 && to < 64);
-            let capture_index = ((pos.side * 6 + piece) * 64 + to) * 6 + target % 6;
-            // SAFETY: legal moves start on a piece square; the table has one
-            // entry for every (side, piece, target, victim type).
-            debug_assert!(capture_index < capture_history.len());
-            let history = unsafe { *capture_history.get_unchecked(capture_index) } as i32;
-            let score = gain * 1024 + history / 16;
-            let capture = kind == Move::CAPTURE || kind == Move::EN_PASSANT;
-            if !capture || pos.see_capture_wins(from, to, kind == Move::EN_PASSANT) {
-                score + CAPTURE_SCORE
-            } else {
-                score - CAPTURE_SCORE
-            }
+            capture_score(pos, m, kind, capture_history)
         } else if m == killers[0] {
             KILLER_SCORE + 1
         } else if m == killers[1] {
@@ -1754,6 +1723,42 @@ fn score_moves(
         } else {
             quiet.score(pos, m)
         };
+    }
+}
+
+/// Scores a capture-like move for ordering: material gain and capture
+/// history above or below the winning-capture range by SEE.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn capture_score(pos: &Position, m: Move, kind: u16, capture_history: &[i16]) -> i32 {
+    let from = m.from();
+    let to = m.to();
+    let piece = pos.board[from] as usize;
+    let target = pos.board[to] as usize;
+    // An en passant victim is not on the target square.
+    let captured = if kind == Move::EN_PASSANT { PAWN } else { target };
+    let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
+    let gain = victim * 8 - piece as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
+    debug_assert!(pos.side < 2 && piece < 6 && to < 64);
+    let capture_index = ((pos.side * 6 + piece) * 64 + to) * 6 + target % 6;
+    // SAFETY: legal moves start on a piece square; the table has one entry
+    // for every (side, piece, target, victim type).
+    debug_assert!(capture_index < capture_history.len());
+    let history = unsafe { *capture_history.get_unchecked(capture_index) } as i32;
+    let score = gain * 1024 + history / 16;
+    let capture = kind == Move::CAPTURE || kind == Move::EN_PASSANT;
+    if !capture || pos.see_capture_wins(from, to, kind == Move::EN_PASSANT) {
+        score + CAPTURE_SCORE
+    } else {
+        score - CAPTURE_SCORE
+    }
+}
+
+/// Scores a list of captures and queen promotions (no quiets) for ordering.
+#[inline]
+fn score_captures(pos: &Position, list: &MoveList, scores: &mut [i32; 256], tt_move: Move, capture_history: &[i16]) {
+    for (slot, &m) in scores.iter_mut().zip(list.as_slice()) {
+        *slot = if m == tt_move { TT_MOVE_SCORE } else { capture_score(pos, m, m.kind(), capture_history) };
     }
 }
 
