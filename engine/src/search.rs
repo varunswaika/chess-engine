@@ -91,13 +91,13 @@ pub struct Searcher {
     pub stop: Arc<AtomicBool>,
     tt: Table,
     /// Quiet history by side, from and to (butterfly).
-    history: Vec<i32>,
+    history: Vec<i16>,
     /// Quiet history by side, moved piece and target square (piece-to).
-    piece_history: Vec<i32>,
+    piece_history: Vec<i16>,
     /// Quiet history by pawn structure, moved piece and target square.
-    pawn_history: Vec<i32>,
+    pawn_history: Vec<i16>,
     /// Capture history by side, moved piece, target square and captured piece.
-    capture_history: Vec<i32>,
+    capture_history: Vec<i16>,
     /// How far the search's results have recently been from the static
     /// evaluation, by side to move and pawn structure.
     correction: Vec<i32>,
@@ -1329,9 +1329,9 @@ impl Searcher {
         let update = |this: &mut Self, m: Move, bonus: i32| {
             let piece = pos.board[m.from()] as usize;
             let slots = this.continuation_slots(pos, m, ply);
-            gravity(&mut this.history[Self::history_index(side, m)], bonus);
-            gravity(&mut this.piece_history[Self::piece_history_index(side, piece, m.to())], bonus);
-            gravity(&mut this.pawn_history[Self::pawn_history_index(pawn_key, pos, m)], bonus);
+            gravity16(&mut this.history[Self::history_index(side, m)], bonus);
+            gravity16(&mut this.piece_history[Self::piece_history_index(side, piece, m.to())], bonus);
+            gravity16(&mut this.pawn_history[Self::pawn_history_index(pawn_key, pos, m)], bonus);
             for (table, slot) in this.continuation.iter_mut().zip(slots) {
                 if let Some(slot) = slot {
                     gravity16(&mut table[slot], bonus);
@@ -1351,11 +1351,11 @@ impl Searcher {
         let bonus = Self::history_bonus(depth);
         if let Some(m) = best {
             let index = Self::capture_history_index(side, pos, m);
-            gravity(&mut self.capture_history[index], bonus);
+            gravity16(&mut self.capture_history[index], bonus);
         }
         for &other in failed {
             let index = Self::capture_history_index(side, pos, other);
-            gravity(&mut self.capture_history[index], -bonus);
+            gravity16(&mut self.capture_history[index], -bonus);
         }
     }
 
@@ -1398,9 +1398,9 @@ fn quiet_score(
     pos: &Position,
     m: Move,
     ply: usize,
-    history: &[i32],
-    piece_history: &[i32],
-    pawn_history: &[i32],
+    history: &[i16],
+    piece_history: &[i16],
+    pawn_history: &[i16],
     pawn_key: u64,
     continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
@@ -1410,9 +1410,9 @@ fn quiet_score(
     let to = m.to();
     let piece_to = (side * 6 + piece) * 64 + to;
     let pawn_slot = (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + piece_to;
-    let mut score = 2 * history[Searcher::history_index(side, m)]
-        + piece_history[piece_to]
-        + 2 * pawn_history[pawn_slot];
+    let mut score = 2 * history[Searcher::history_index(side, m)] as i32
+        + piece_history[piece_to] as i32
+        + 2 * pawn_history[pawn_slot] as i32;
     // Plies 1, 2, 4, 6, stopping at the root or a null move.
     if ply >= 1 && played[ply - 1] != NO_COUNTER {
         score += 2 * continuation[0][played[ply - 1] * PIECE_TO + piece_to] as i32;
@@ -1468,11 +1468,11 @@ fn score_moves(
     ply: usize,
     killers: [Move; 2],
     counter: Move,
-    history: &[i32],
-    piece_history: &[i32],
-    pawn_history: &[i32],
+    history: &[i16],
+    piece_history: &[i16],
+    pawn_history: &[i16],
     pawn_key: u64,
-    capture_history: &[i32],
+    capture_history: &[i16],
     continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
     root_best: Move,
@@ -1487,7 +1487,7 @@ fn score_moves(
             let captured = if m.kind() == Move::EN_PASSANT { PAWN } else { pos.board[m.to()] as usize };
             let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
             let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
-            let history = capture_history[Searcher::capture_history_index(pos.side, pos, m)];
+            let history = capture_history[Searcher::capture_history_index(pos.side, pos, m)] as i32;
             let score = gain * 1024 + history / 16;
             if !pos.see_at_least(m, 0) {
                 score - CAPTURE_SCORE
@@ -1513,11 +1513,6 @@ fn score_moves(
 fn gravity_value(h: i32, bonus: i32) -> i32 {
     let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
     (h + bonus - h * bonus.abs() / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX)
-}
-
-#[inline]
-fn gravity(h: &mut i32, bonus: i32) {
-    *h = gravity_value(*h, bonus);
 }
 
 #[inline]
@@ -1666,27 +1661,21 @@ mod tests {
 
     #[test]
     fn gravity_keeps_scores_bounded() {
-        let mut h = 0;
+        let mut h: i16 = 0;
         for _ in 0..100 {
-            gravity(&mut h, 2400);
-            assert!(h.abs() <= HISTORY_MAX);
+            gravity16(&mut h, 2400);
+            assert!(h.abs() <= HISTORY_MAX as i16);
         }
-        assert_eq!(h, HISTORY_MAX);
+        assert_eq!(h, HISTORY_MAX as i16);
         for _ in 0..100 {
-            gravity(&mut h, -2400);
-            assert!(h.abs() <= HISTORY_MAX);
+            gravity16(&mut h, -2400);
+            assert!(h.abs() <= HISTORY_MAX as i16);
         }
-        assert!(h < -HISTORY_MAX / 2);
-        gravity(&mut h, HISTORY_MAX * 4);
-        assert_eq!(h, HISTORY_MAX);
-        let mut small: i16 = 0;
-        for _ in 0..100 {
-            gravity16(&mut small, 2400);
-            assert!(small.abs() <= HISTORY_MAX as i16);
-        }
-        assert_eq!(small, HISTORY_MAX as i16);
-        gravity16(&mut small, -HISTORY_MAX * 4);
-        assert_eq!(small, -HISTORY_MAX as i16);
+        assert!(h < -(HISTORY_MAX as i16) / 2);
+        gravity16(&mut h, HISTORY_MAX * 4);
+        assert_eq!(h, HISTORY_MAX as i16);
+        gravity16(&mut h, -HISTORY_MAX * 4);
+        assert_eq!(h, -(HISTORY_MAX as i16));
     }
 
     #[test]
