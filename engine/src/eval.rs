@@ -102,6 +102,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         let beside = (file & !FILE_A) >> 1 | (file & !FILE_H) << 1;
         let rank = sq / 8;
         let ahead = if us == WHITE { (!0u64 << 8) << (rank * 8) } else { (1u64 << (rank * 8)) - 1 };
+        let defended = pawn_attacks(them, sq) & our_pawns;
         if our_pawns & file & ahead != 0 {
             add(DOUBLED_PAWN, 1);
         } else if their_pawns & (file | beside) & ahead == 0 {
@@ -109,7 +110,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
             add(PASSED_PAWN + progress.min(6), 1);
             let stop = if us == WHITE { sq + 8 } else { sq - 8 };
             add(PASSED_KING, distance(enemy_king, stop) - distance(our_king, stop));
-            if pawn_attacks(them, sq) & our_pawns != 0 {
+            if defended != 0 {
                 add(PASSED_PROTECTED, 1);
             }
         }
@@ -119,7 +120,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         // A pawn is connected when another pawn defends it or stands beside
         // it on the same rank.
         let same_rank_beside = ((bit(sq) & !FILE_A) >> 1) | ((bit(sq) & !FILE_H) << 1);
-        if our_pawns & (pawn_attacks(them, sq) | same_rank_beside) != 0 {
+        if defended != 0 || our_pawns & same_rank_beside != 0 {
             let progress = if us == WHITE { rank.saturating_sub(1) } else { 6usize.saturating_sub(rank) };
             add(CONNECTED_PAWN + progress.min(5), 1);
         }
@@ -159,24 +160,25 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     // Mobility: squares each piece can go to that are not held by our own
     // pawns or king and not covered by an enemy pawn.
     let area = !(our_pawns | pos.pieces[KING] & ours | their_pawn_attacks);
-    for (piece, &typical) in TYPICAL_MOBILITY.iter().enumerate().skip(KNIGHT) {
-        for sq in bits(pos.pieces[piece] & ours) {
-            let attacks = match piece {
-                KNIGHT => knight_attacks(sq),
-                BISHOP => bishop_attacks(sq, occupied),
-                ROOK => rook_attacks(sq, occupied),
-                _ => bishop_attacks(sq, occupied) | rook_attacks(sq, occupied),
-            };
-            add(MOBILITY + piece - 1, (attacks & area).count_ones() as i32 - typical);
-            if piece <= BISHOP && attacks & heavy != 0 {
-                add(MINOR_THREAT, (attacks & heavy).count_ones() as i32);
+    macro_rules! mobility {
+        ($piece:expr, $attacks:expr, $minor:expr) => {
+            for sq in bits(pos.pieces[$piece] & ours) {
+                let attacks: u64 = $attacks(sq);
+                add(MOBILITY + $piece - 1, (attacks & area).count_ones() as i32 - TYPICAL_MOBILITY[$piece]);
+                if $minor && attacks & heavy != 0 {
+                    add(MINOR_THREAT, (attacks & heavy).count_ones() as i32);
+                }
+                let near = (attacks & their_ring).count_ones() as i32;
+                if near != 0 {
+                    add(KING_ATTACK + $piece - 1, near);
+                }
             }
-            let near = (attacks & their_ring).count_ones() as i32;
-            if near != 0 {
-                add(KING_ATTACK + piece - 1, near);
-            }
-        }
+        };
     }
+    mobility!(KNIGHT, knight_attacks, true);
+    mobility!(BISHOP, |sq| bishop_attacks(sq, occupied), true);
+    mobility!(ROOK, |sq| rook_attacks(sq, occupied), false);
+    mobility!(QUEEN, |sq| bishop_attacks(sq, occupied) | rook_attacks(sq, occupied), false);
 }
 
 /// The square colour: 0 for a1, h8 and the other even-parity squares.
