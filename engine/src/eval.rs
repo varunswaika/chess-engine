@@ -107,14 +107,12 @@ const BESIDE_SQUARES: [u64; 64] = {
 
 const KING_DISTANCE: [u8; 64 * 64] = {
     let mut table = [0u8; 64 * 64];
-    let mut a = 0;
+    let mut a = 0usize;
     while a < 64 {
-        let mut b = 0;
+        let mut b = 0usize;
         while b < 64 {
-            let (fa, fb) = (a & 7, b & 7);
-            let file = if fa > fb { fa - fb } else { fb - fa };
-            let (ra, rb) = (a >> 3, b >> 3);
-            let rank = if ra > rb { ra - rb } else { rb - ra };
+            let file = (a & 7).abs_diff(b & 7);
+            let rank = (a >> 3).abs_diff(b >> 3);
             table[a * 64 + b] = if file > rank { file as u8 } else { rank as u8 };
             b += 1;
         }
@@ -211,8 +209,8 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     add(KING_SHIELD, (our_pawns & (ring | front) & ahead).count_ones() as i32);
     let first_file = (king & 7).saturating_sub(1);
     let last_file = ((king & 7) + 1).min(7);
-    for file in first_file..=last_file {
-        if our_pawns & FILES[file] == 0 {
+    for &file in &FILES[first_file..=last_file] {
+        if our_pawns & file == 0 {
             add(KING_OPEN_FILE, 1);
         }
     }
