@@ -43,6 +43,20 @@ const RAZOR_DEPTH: i32 = 252;
 const CORRECTION_SIZE: usize = 1 << 14;
 const CORRECTION_GRAIN: i32 = 256;
 const CORRECTION_MAX: i32 = 64 * CORRECTION_GRAIN;
+/// Relative weights of pawn, minor-piece and non-pawn corrections, after
+/// Stockfish 19's correction_value weights.
+const CORRECTION_PAWN_WEIGHT: i32 = 15341;
+const CORRECTION_MINOR_WEIGHT: i32 = 10569;
+const CORRECTION_NONPAWN_WEIGHT: i32 = 12906;
+const CORRECTION_WEIGHT_SUM: i32 =
+    CORRECTION_PAWN_WEIGHT + CORRECTION_MINOR_WEIGHT + 2 * CORRECTION_NONPAWN_WEIGHT;
+
+#[derive(Clone, Copy)]
+struct CorrectionIndices {
+    pawn: usize,
+    minor: usize,
+    nonpawn: [usize; 2],
+}
 /// Delta-pruning margin in quiescence: a capture that cannot add this much
 /// over the static evaluation cannot raise alpha.
 const QS_DELTA_MARGIN: i32 = 200;
@@ -102,8 +116,11 @@ pub struct Searcher {
     /// Capture history by side, moved piece, target square and captured piece.
     capture_history: Vec<i16>,
     /// How far the search's results have recently been from the static
-    /// evaluation, by side to move and pawn structure.
+    /// evaluation, by side to move and pawn structure, minor-piece placement
+    /// and each side's non-pawn placement.
     correction: Vec<i32>,
+    minor_correction: Vec<i32>,
+    nonpawn_correction: [Vec<i32>; 2],
     killers: [[Move; 2]; MAX_PLY],
     /// The reply that last refuted each (piece, target square) move.
     counters: [[Move; 64]; 12],
@@ -229,6 +246,8 @@ impl Searcher {
             pawn_history: vec![0; PAWN_HISTORY_SIZE * PIECE_TO],
             capture_history: vec![0; 2 * 6 * 64 * 6],
             correction: vec![0; 2 * CORRECTION_SIZE],
+            minor_correction: vec![0; 2 * CORRECTION_SIZE],
+            nonpawn_correction: [vec![0; 2 * CORRECTION_SIZE], vec![0; 2 * CORRECTION_SIZE]],
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
@@ -285,6 +304,8 @@ impl Searcher {
         self.pawn_history.fill(0);
         self.capture_history.fill(0);
         self.correction.fill(0);
+        self.minor_correction.fill(0);
+        self.nonpawn_correction.iter_mut().for_each(|c| c.fill(0));
         self.counters = [[Move::NONE; 64]; 12];
         self.continuation.iter_mut().for_each(|c| c.fill(0));
         self.evals.fill(NO_EVAL);
@@ -545,11 +566,34 @@ impl Searcher {
         white.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ black.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
     }
 
-    /// The correction history slot of a position: its side to move and a
-    /// hash of where each side's pawns stand.
     #[inline]
-    fn correction_index(&self, pos: &Position, pawn_key: u64) -> usize {
-        pos.side * CORRECTION_SIZE + (pawn_key >> (64 - CORRECTION_SIZE.ilog2())) as usize
+    fn correction_bucket(key: u64) -> usize {
+        (key >> (64 - CORRECTION_SIZE.ilog2())) as usize
+    }
+
+    #[inline]
+    fn placement_key(white: u64, black: u64) -> u64 {
+        white.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ black.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+    }
+
+    /// The correction history slots of a position: its side to move and
+    /// hashes of its pawn structure, minor pieces and each colour's non-pawns.
+    #[inline]
+    fn correction_indices(&self, pos: &Position, pawn_key: u64) -> CorrectionIndices {
+        let minors = pos.pieces[KNIGHT] | pos.pieces[BISHOP];
+        let minor_key =
+            Self::placement_key(minors & pos.colours[WHITE], minors & pos.colours[BLACK]);
+        let white_nonpawn = pos.colours[WHITE] & !pos.pieces[PAWN];
+        let black_nonpawn = pos.colours[BLACK] & !pos.pieces[PAWN];
+        let side = pos.side * CORRECTION_SIZE;
+        CorrectionIndices {
+            pawn: side + Self::correction_bucket(pawn_key),
+            minor: side + Self::correction_bucket(minor_key),
+            nonpawn: [
+                side + Self::correction_bucket(Self::placement_key(white_nonpawn, 0)),
+                side + Self::correction_bucket(Self::placement_key(black_nonpawn, 0)),
+            ],
+        }
     }
 
     #[inline]
@@ -558,10 +602,28 @@ impl Searcher {
         (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + piece_to
     }
 
-    /// The static evaluation moved by what the correction history has learnt.
+    /// Move one observation towards the search result in all four histories.
     #[inline]
-    fn corrected(&self, eval: i32, index: usize) -> i32 {
-        (eval + self.correction[index] / CORRECTION_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    fn update_corrections(&mut self, indices: CorrectionIndices, target: i32, weight: i32) {
+        let update = |c: &mut i32| {
+            *c = (*c * (256 - weight) + target * weight) / 256;
+        };
+        update(&mut self.correction[indices.pawn]);
+        update(&mut self.minor_correction[indices.minor]);
+        update(&mut self.nonpawn_correction[0][indices.nonpawn[0]]);
+        update(&mut self.nonpawn_correction[1][indices.nonpawn[1]]);
+    }
+
+    /// The static evaluation moved by what the correction histories have learnt.
+    #[inline]
+    fn corrected(&self, eval: i32, indices: CorrectionIndices) -> i32 {
+        let sum = CORRECTION_PAWN_WEIGHT * self.correction[indices.pawn]
+            + CORRECTION_MINOR_WEIGHT * self.minor_correction[indices.minor]
+            + CORRECTION_NONPAWN_WEIGHT
+                * (self.nonpawn_correction[0][indices.nonpawn[0]]
+                    + self.nonpawn_correction[1][indices.nonpawn[1]]);
+        (eval + sum / (CORRECTION_WEIGHT_SUM * CORRECTION_GRAIN))
+            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
     #[inline]
@@ -686,8 +748,8 @@ impl Searcher {
             None => evaluate(pos),
         };
         let pawn_key = Self::pawn_key(pos);
-        let correction_index = self.correction_index(pos, pawn_key);
-        let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_index) };
+        let correction_indices = self.correction_indices(pos, pawn_key);
+        let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_indices) };
         // Is the position getting better for the side to move? If not,
         // late moves deserve less attention.
         let improving = record_eval(&mut self.evals, ply, static_eval, in_check);
@@ -1031,8 +1093,7 @@ impl Searcher {
             {
                 let target = ((best - raw_eval) * CORRECTION_GRAIN).clamp(-CORRECTION_MAX, CORRECTION_MAX);
                 let weight = (depth + 1).min(16);
-                let c = &mut self.correction[correction_index];
-                *c = (*c * (256 - weight) + target * weight) / 256;
+                self.update_corrections(correction_indices, target, weight);
             }
         }
         best
@@ -1210,7 +1271,8 @@ impl Searcher {
         let mut best = -MATE + ply as i32;
         let mut stand_pat = 0;
         if !in_check {
-            stand_pat = self.corrected(raw_eval, self.correction_index(pos, pawn_key));
+            let correction_indices = self.correction_indices(pos, pawn_key);
+            stand_pat = self.corrected(raw_eval, correction_indices);
             best = stand_pat;
             if let Some(entry) = entry {
                 let score = score_from_tt(entry.score as i32, ply, pos.halfmove as usize);
@@ -1753,6 +1815,48 @@ mod tests {
         assert_eq!(h, HISTORY_MAX as i16);
         gravity16(&mut h, -HISTORY_MAX * 4);
         assert_eq!(h, -(HISTORY_MAX as i16));
+    }
+
+    #[test]
+    fn correction_history_tracks_pawn_minor_and_nonpawn_placement() {
+        let pos = Position::from_fen("r3k3/8/8/8/8/8/4P3/4K1N1 w - - 0 1").unwrap();
+        let black = Position::from_fen("r3k3/8/8/8/8/8/4P3/4K1N1 b - - 0 1").unwrap();
+        let knight = Position::from_fen("r3k3/8/8/8/8/8/4P3/4K2N w - - 0 1").unwrap();
+        let pawn = Position::from_fen("r3k3/8/8/8/8/4P3/8/4K1N1 w - - 0 1").unwrap();
+        let mut searcher = Searcher::new(1);
+        let key = Searcher::pawn_key(&pos);
+        let idx = searcher.correction_indices(&pos, key);
+        let idx_knight = searcher.correction_indices(&knight, key);
+        let idx_pawn = searcher.correction_indices(&pawn, Searcher::pawn_key(&pawn));
+        let idx_black = searcher.correction_indices(&black, key);
+        assert_eq!(idx.pawn, idx_knight.pawn);
+        assert_ne!(idx.minor, idx_knight.minor);
+        assert_ne!(idx.nonpawn[0], idx_knight.nonpawn[0]);
+        assert_eq!(idx.nonpawn[1], idx_knight.nonpawn[1]);
+        assert_ne!(idx.pawn, idx_pawn.pawn);
+        assert_ne!(idx.pawn, idx_black.pawn);
+        assert_ne!(idx.minor, idx_black.minor);
+        assert_ne!(idx.nonpawn[0], idx_black.nonpawn[0]);
+
+        let values = [10, 20, 30, 40];
+        searcher.correction[idx.pawn] = values[0] * CORRECTION_GRAIN;
+        searcher.minor_correction[idx.minor] = values[1] * CORRECTION_GRAIN;
+        searcher.nonpawn_correction[0][idx.nonpawn[0]] = values[2] * CORRECTION_GRAIN;
+        searcher.nonpawn_correction[1][idx.nonpawn[1]] = values[3] * CORRECTION_GRAIN;
+        let expected = 100
+            + (CORRECTION_PAWN_WEIGHT * values[0]
+                + CORRECTION_MINOR_WEIGHT * values[1]
+                + CORRECTION_NONPAWN_WEIGHT * (values[2] + values[3]))
+                / CORRECTION_WEIGHT_SUM;
+        assert_eq!(searcher.corrected(100, idx), expected);
+
+        searcher.update_corrections(idx, 64 * CORRECTION_GRAIN, 16);
+        assert!(searcher.correction[idx.pawn] > values[0] * CORRECTION_GRAIN);
+        assert!(searcher.minor_correction[idx.minor] > values[1] * CORRECTION_GRAIN);
+        assert!(searcher.nonpawn_correction[0][idx.nonpawn[0]] > values[2] * CORRECTION_GRAIN);
+        assert!(searcher.nonpawn_correction[1][idx.nonpawn[1]] > values[3] * CORRECTION_GRAIN);
+        searcher.clear();
+        assert_eq!(searcher.corrected(100, idx), 100);
     }
 
     #[test]
