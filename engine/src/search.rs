@@ -141,6 +141,10 @@ pub struct Searcher {
     tablebases: Tablebases,
     /// When non-empty, only these legal moves are searched at the root.
     root_filter: MoveList,
+    /// Last completed score of the previous timed search, and its final time
+    /// reduction, carried between moves as in Stockfish's time manager.
+    previous_score: Option<i32>,
+    previous_time_reduction: f64,
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -244,6 +248,8 @@ impl Searcher {
             double_extensions: [0; MAX_PLY],
             tablebases: Tablebases::default(),
             root_filter: MoveList::new(),
+            previous_score: None,
+            previous_time_reduction: 1.0,
         }
     }
 
@@ -276,6 +282,8 @@ impl Searcher {
         self.continuation.iter_mut().for_each(|c| c.fill(0));
         self.evals.fill(NO_EVAL);
         self.root_best = Move::NONE;
+        self.previous_score = None;
+        self.previous_time_reduction = 1.0;
     }
 
     /// Finds the best move for the side to move. `on_info` is called after
@@ -342,14 +350,21 @@ impl Searcher {
             self.root_filter = root;
         }
         let mut best = root.as_slice()[0];
-        let mut stable = 0;
         let mut recent_scores = [0i32; 4];
+        let mut recent_count = 0usize;
+        let mut last_change_depth = 0;
+        let mut total_changes = 0.0;
+        let mut time_reduction = self.previous_time_reduction;
+        let mut last_completed_score = None;
         let hard_time = limits.move_time.unwrap_or(f64::INFINITY);
 
         let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 1).clamp(1, MAX_PLY as i32 - 1);
         for depth in 1..=max_depth {
             self.iteration_depth = depth;
             let nodes_before = self.nodes;
+            if depth > 1 {
+                total_changes *= 0.5;
+            }
             let score = self.search_root(pos, depth, info.score);
             // An interrupted iteration still counts if it finished at least
             // one move: the previous best move is searched first, so
@@ -370,7 +385,11 @@ impl Searcher {
                 break;
             }
             self.completed_depth = depth;
-            stable = if best == previous { stable + 1 } else { 0 };
+            if depth > 1 && best != previous {
+                total_changes += 1.0;
+                last_change_depth = depth;
+            }
+            last_completed_score = Some(score);
             info.depth = depth;
             info.nodes = self.nodes;
             info.time = now_ms() - start;
@@ -393,23 +412,27 @@ impl Searcher {
                 break;
             }
             if let Some(soft) = limits.soft_time {
-                // Spend less on a move that has stayed best for several
-                // iterations, more on one that has just changed or whose
-                // score has dropped. If most nodes went to lines other than
-                // the best move, allow extra time to check it.
-                let stability = [1.6, 1.25, 1.0, 0.85, 0.7][stable.min(4)];
-                let count = (depth as usize - 1).min(recent_scores.len());
-                let drop = if count >= 2 {
-                    let average = recent_scores[..count].iter().sum::<i32>() as f64 / count as f64;
-                    (average - score as f64).max(0.0)
-                } else {
-                    0.0
-                };
-                let panic = 1.0 + (drop / 250.0).min(0.35);
+                // Stockfish 19's dynamic soft limit: a move that has stayed
+                // best for many iterations gets less time, a recent change,
+                // several changes, or a falling score gets more, smoothed
+                // with the previous move's time reduction.
                 let iteration_nodes = (self.nodes - nodes_before).max(1) as f64;
                 let best_share = (self.root_move_nodes as f64 / iteration_nodes).clamp(0.0, 1.0);
-                let node_share = 1.0 + (0.5 - best_share).max(0.0);
-                let scale = stability * panic * node_share;
+                let old_score = if recent_count >= recent_scores.len() {
+                    recent_scores[recent_scores.len() - 1]
+                } else {
+                    self.previous_score.unwrap_or(score)
+                };
+                let (scale, next_reduction) = soft_time_scale(
+                    self.previous_time_reduction,
+                    depth - last_change_depth,
+                    total_changes,
+                    score,
+                    self.previous_score.unwrap_or(score),
+                    old_score,
+                    best_share,
+                );
+                time_reduction = next_reduction;
                 let target = (soft * scale).min(hard_time * 0.95);
                 if root.len() == 1 || info.time >= target {
                     break;
@@ -417,6 +440,13 @@ impl Searcher {
             }
             recent_scores.rotate_right(1);
             recent_scores[0] = score;
+            recent_count = (recent_count + 1).min(recent_scores.len());
+        }
+        if limits.soft_time.is_some() {
+            if let Some(score) = last_completed_score.filter(|score| score.abs() < MATE_BOUND) {
+                self.previous_score = Some(score);
+            }
+            self.previous_time_reduction = time_reduction;
         }
         if let Some(tb_score) = tb_score {
             info.score = tb_score;
@@ -1489,6 +1519,50 @@ fn gravity16(h: &mut i16, bonus: i32) {
     *h = gravity_value(*h as i32, bonus) as i16;
 }
 
+/// Linearly interpolate with clamping, as Stockfish's helper does.
+#[inline]
+fn interpolate(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    if x <= x0 {
+        y0
+    } else if x >= x1 {
+        y1
+    } else {
+        y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    }
+}
+
+/// Time reduction from the number of iterations since the best move last
+/// changed (Stockfish 19's table and clamps).
+#[inline]
+fn time_reduction_for(span: i32) -> f64 {
+    interpolate(span as f64, 4.96, 18.79, 0.639, 1.712).clamp(0.629, 1.544)
+}
+
+/// Multiplier for the soft time limit and the time reduction to carry to the
+/// next move, following Stockfish 19's falling evaluation, best-move
+/// stability, change count, smoothing and effort-share terms.
+#[allow(clippy::too_many_arguments)]
+fn soft_time_scale(
+    previous_time_reduction: f64,
+    iterations_since_change: i32,
+    total_best_changes: f64,
+    score: i32,
+    previous_score: i32,
+    old_score: i32,
+    best_node_share: f64,
+) -> (f64, f64) {
+    let time_reduction = time_reduction_for(iterations_since_change);
+    let reduction = (1.468 + previous_time_reduction) / (2.284 * time_reduction);
+    let falling = (11.48
+        + 2.30 * (previous_score - score) as f64
+        + 1.1 * (old_score - score) as f64)
+        / 100.0;
+    let falling = falling.clamp(0.576, 1.728);
+    let instability = 1.077 + 2.229 * total_best_changes;
+    let node_share = 1.0 + (0.5 - best_node_share).max(0.0);
+    (falling * reduction * instability * node_share, time_reduction)
+}
+
 /// Mate scores are stored relative to the node, not the root.
 #[inline]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
@@ -1677,6 +1751,30 @@ mod tests {
             let slot = slot.expect("a continuation slot");
             assert!(table[slot] > 0);
         }
+    }
+
+    #[test]
+    fn soft_time_scale_follows_stockfish_factors() {
+        let base = soft_time_scale(1.0, 8, 0.0, 20, 20, 20, 0.5);
+        // More changes, a falling score, or a recent best-move change spend more.
+        assert!(soft_time_scale(1.0, 8, 1.0, 20, 20, 20, 0.5).0 > base.0);
+        assert!(soft_time_scale(1.0, 8, 0.0, -60, 20, 20, 0.5).0 > base.0);
+        assert!(soft_time_scale(1.0, 1, 0.0, 20, 20, 20, 0.5).0 > base.0);
+        // A rising score or a best move using less than half the nodes stays
+        // at the floor / gets a share bonus.
+        assert!(soft_time_scale(1.0, 8, 0.0, 120, 20, 20, 0.5).0 <= base.0);
+        assert!(soft_time_scale(1.0, 8, 0.0, 20, 20, 20, 0.1).0 > base.0);
+        // Smoothing raises the scale when the previous reduction was high.
+        assert!(soft_time_scale(1.3, 8, 0.0, 20, 20, 20, 0.5).0 > base.0);
+        let (_, r) = base;
+        assert!((0.629..=1.544).contains(&r));
+        assert!(time_reduction_for(0) < time_reduction_for(12));
+        assert_eq!(time_reduction_for(100), 1.544);
+        assert_eq!(time_reduction_for(-5), 0.639);
+        let low = soft_time_scale(1.0, 8, 0.0, -1000, 0, 0, 0.5).0;
+        let high = soft_time_scale(1.0, 8, 0.0, 1000, 0, 0, 0.5).0;
+        assert!(low > high);
+        assert!(low.is_finite() && high.is_finite());
     }
 
     #[test]
