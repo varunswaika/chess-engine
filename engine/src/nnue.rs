@@ -434,6 +434,174 @@ impl Network {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_scalar_width<const H: usize>(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        from: usize,
+        to: usize,
+        victim_colour: usize,
+        victim_piece: usize,
+        victim_sq: usize,
+    ) {
+        let (first, second) = accumulator.split_at_mut(H);
+        let second = &mut second[..H];
+        let f0a = feature(0, colour, piece, from) * H;
+        let f0b = feature(0, colour, piece, to) * H;
+        let f0c = feature(0, victim_colour, victim_piece, victim_sq) * H;
+        let f1a = feature(1, colour, piece, from) * H;
+        let f1b = feature(1, colour, piece, to) * H;
+        let f1c = feature(1, victim_colour, victim_piece, victim_sq) * H;
+        let first: &mut [i16; H] = first.try_into().expect("accumulator width");
+        let second: &mut [i16; H] = second.try_into().expect("accumulator width");
+        let from0: &[i16; H] = (&self.feature_weights[f0a..f0a + H]).try_into().expect("weight width");
+        let to0: &[i16; H] = (&self.feature_weights[f0b..f0b + H]).try_into().expect("weight width");
+        let cap0: &[i16; H] = (&self.feature_weights[f0c..f0c + H]).try_into().expect("weight width");
+        let from1: &[i16; H] = (&self.feature_weights[f1a..f1a + H]).try_into().expect("weight width");
+        let to1: &[i16; H] = (&self.feature_weights[f1b..f1b + H]).try_into().expect("weight width");
+        let cap1: &[i16; H] = (&self.feature_weights[f1c..f1c + H]).try_into().expect("weight width");
+        for i in 0..H {
+            first[i] = first[i].wrapping_sub(cap0[i]).wrapping_sub(from0[i]).wrapping_add(to0[i]);
+            second[i] = second[i].wrapping_sub(cap1[i]).wrapping_sub(from1[i]).wrapping_add(to1[i]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn capture_pair_avx2<const H: usize>(
+        first: &mut [i16],
+        from0: &[i16],
+        to0: &[i16],
+        cap0: &[i16],
+        second: &mut [i16],
+        from1: &[i16],
+        to1: &[i16],
+        cap1: &[i16],
+    ) {
+        use std::arch::x86_64::*;
+        let first_ptr = first.as_mut_ptr();
+        let second_ptr = second.as_mut_ptr();
+        macro_rules! run {
+            ($ap:expr, $fp:expr, $tp:expr, $cp:expr) => {
+                let mut i = 0;
+                while i < H {
+                    let a = _mm256_loadu_si256($ap.add(i) as *const __m256i);
+                    let f = _mm256_loadu_si256($fp.add(i) as *const __m256i);
+                    let t = _mm256_loadu_si256($tp.add(i) as *const __m256i);
+                    let c = _mm256_loadu_si256($cp.add(i) as *const __m256i);
+                    let r = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(a, c), f), t);
+                    _mm256_storeu_si256($ap.add(i) as *mut __m256i, r);
+                    i += 16;
+                }
+            };
+        }
+        run!(first_ptr, from0.as_ptr(), to0.as_ptr(), cap0.as_ptr());
+        run!(second_ptr, from1.as_ptr(), to1.as_ptr(), cap1.as_ptr());
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_width<const H: usize>(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        from: usize,
+        to: usize,
+        victim_colour: usize,
+        victim_piece: usize,
+        victim_sq: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if Self::has_avx2() {
+            let (first, second) = accumulator.split_at_mut(H);
+            let second = &mut second[..H];
+            let f0a = feature(0, colour, piece, from) * H;
+            let f0b = feature(0, colour, piece, to) * H;
+            let f0c = feature(0, victim_colour, victim_piece, victim_sq) * H;
+            let f1a = feature(1, colour, piece, from) * H;
+            let f1b = feature(1, colour, piece, to) * H;
+            let f1c = feature(1, victim_colour, victim_piece, victim_sq) * H;
+            let from0 = &self.feature_weights[f0a..f0a + H];
+            let to0 = &self.feature_weights[f0b..f0b + H];
+            let cap0 = &self.feature_weights[f0c..f0c + H];
+            let from1 = &self.feature_weights[f1a..f1a + H];
+            let to1 = &self.feature_weights[f1b..f1b + H];
+            let cap1 = &self.feature_weights[f1c..f1c + H];
+            // SAFETY: H is a multiple of 16, slices have H elements and AVX2
+            // was detected at runtime.
+            unsafe {
+                Self::capture_pair_avx2::<H>(first, from0, to0, cap0, second, from1, to1, cap1);
+            }
+            return;
+        }
+        self.capture_scalar_width::<H>(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_generic(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        from: usize,
+        to: usize,
+        victim_colour: usize,
+        victim_piece: usize,
+        victim_sq: usize,
+    ) {
+        let hidden = self.hidden();
+        for perspective in 0..2 {
+            let a = feature(perspective, colour, piece, from) * hidden;
+            let b = feature(perspective, colour, piece, to) * hidden;
+            let c = feature(perspective, victim_colour, victim_piece, victim_sq) * hidden;
+            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
+            for i in 0..hidden {
+                half[i] = half[i]
+                    .wrapping_sub(self.feature_weights[c + i])
+                    .wrapping_sub(self.feature_weights[a + i])
+                    .wrapping_add(self.feature_weights[b + i]);
+            }
+        }
+    }
+
+    /// Updates the accumulator for a capture: removes the captured piece,
+    /// moves the capturing piece, all in one pass.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        from: usize,
+        to: usize,
+        victim_colour: usize,
+        victim_piece: usize,
+        victim_sq: usize,
+    ) {
+        match self.hidden() {
+            64 => {
+                self.capture_width::<64>(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq)
+            }
+            128 => {
+                self.capture_width::<128>(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq)
+            }
+            256 => {
+                self.capture_width::<256>(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq)
+            }
+            512 => {
+                self.capture_width::<512>(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq)
+            }
+            _ => self.capture_generic(accumulator, colour, piece, from, to, victim_colour, victim_piece, victim_sq),
+        }
+    }
+
+    #[inline]
     pub fn add(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
         match self.hidden() {
             64 => self.update_width::<64>(accumulator, colour, piece, sq, true),
@@ -762,6 +930,90 @@ mod tests {
                 }
                 assert_eq!(scalar, expected, "scalar accumulator H={hidden} add={add}");
                 assert_eq!(dispatched, expected, "dispatched accumulator H={hidden} add={add}");
+            }
+        }
+    }
+
+    #[test]
+    fn fused_swap_and_capture_match_separate_updates() {
+        for hidden in [64usize, 128, 256, 512, 100] {
+            let net = test_network(hidden, 0x1234_5678_9abc_def0 ^ hidden as u64);
+            let mut rng = 0x0f0f_1234_5678_9abc_u64;
+            let base: Vec<i16> = (0..2 * hidden).map(|_| next(&mut rng) as i16).collect();
+            let (colour, piece, from, to) = (WHITE, KNIGHT, 12, 28);
+            let (victim_colour, victim_piece, victim_sq) = (BLACK, BISHOP, 28);
+
+            let mut expected = base.clone();
+            naive_update(&net, &mut expected, colour, piece, from, false);
+            naive_update(&net, &mut expected, colour, piece, to, true);
+            let mut dispatched = base.clone();
+            net.swap(&mut dispatched, colour, piece, from, to);
+            assert_eq!(dispatched, expected, "dispatched swap H={hidden}");
+            if matches!(hidden, 64 | 128 | 256 | 512) {
+                let mut scalar = base.clone();
+                match hidden {
+                    64 => net.swap_scalar_width::<64>(&mut scalar, colour, piece, from, to),
+                    128 => net.swap_scalar_width::<128>(&mut scalar, colour, piece, from, to),
+                    256 => net.swap_scalar_width::<256>(&mut scalar, colour, piece, from, to),
+                    512 => net.swap_scalar_width::<512>(&mut scalar, colour, piece, from, to),
+                    _ => unreachable!(),
+                }
+                assert_eq!(scalar, expected, "scalar swap H={hidden}");
+            }
+
+            let mut expected = base.clone();
+            naive_update(&net, &mut expected, victim_colour, victim_piece, victim_sq, false);
+            naive_update(&net, &mut expected, colour, piece, from, false);
+            naive_update(&net, &mut expected, colour, piece, to, true);
+            let mut dispatched = base.clone();
+            net.capture(&mut dispatched, colour, piece, from, to, victim_colour, victim_piece, victim_sq);
+            assert_eq!(dispatched, expected, "dispatched capture H={hidden}");
+            if matches!(hidden, 64 | 128 | 256 | 512) {
+                let mut scalar = base.clone();
+                match hidden {
+                    64 => net.capture_scalar_width::<64>(
+                        &mut scalar,
+                        colour,
+                        piece,
+                        from,
+                        to,
+                        victim_colour,
+                        victim_piece,
+                        victim_sq,
+                    ),
+                    128 => net.capture_scalar_width::<128>(
+                        &mut scalar,
+                        colour,
+                        piece,
+                        from,
+                        to,
+                        victim_colour,
+                        victim_piece,
+                        victim_sq,
+                    ),
+                    256 => net.capture_scalar_width::<256>(
+                        &mut scalar,
+                        colour,
+                        piece,
+                        from,
+                        to,
+                        victim_colour,
+                        victim_piece,
+                        victim_sq,
+                    ),
+                    512 => net.capture_scalar_width::<512>(
+                        &mut scalar,
+                        colour,
+                        piece,
+                        from,
+                        to,
+                        victim_colour,
+                        victim_piece,
+                        victim_sq,
+                    ),
+                    _ => unreachable!(),
+                }
+                assert_eq!(scalar, expected, "scalar capture H={hidden}");
             }
         }
     }

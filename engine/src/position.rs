@@ -485,6 +485,34 @@ impl Position {
                 let top = self.accumulators.len() - stride;
                 network.swap(&mut self.accumulators[top..], us, piece, from, to);
             }
+        } else if (kind == Move::CAPTURE || kind == Move::EN_PASSANT) && captured != EMPTY {
+            // A capture without promotion: update both pieces, hash, sums,
+            // phase and accumulator in one pass.
+            let victim = captured as usize;
+            self.pieces[victim] &= !bit(captured_sq);
+            self.colours[them] &= !bit(captured_sq);
+            let masks = bit(from) | bit(to);
+            self.pieces[piece] ^= masks;
+            self.colours[us] ^= masks;
+            self.board[from] = EMPTY;
+            self.board[to] = piece as u8;
+            if captured_sq != to {
+                self.board[captured_sq] = EMPTY;
+            }
+            self.hash ^= piece_key(them, victim, captured_sq) ^ piece_key(us, piece, from) ^ piece_key(us, piece, to);
+            let (mg_cap, eg_cap) = piece_square(them, victim, captured_sq);
+            let (mg_from, eg_from) = piece_square(us, piece, from);
+            let (mg_to, eg_to) = piece_square(us, piece, to);
+            self.mg += mg_to - mg_from - mg_cap;
+            self.eg += eg_to - eg_from - eg_cap;
+            self.phase -= PHASE_WEIGHT[victim];
+            self.halfmove = 0;
+            if !self.accumulators.is_empty() {
+                let network = network().expect("an accumulator needs an installed network");
+                let stride = 2 * network.hidden();
+                let top = self.accumulators.len() - stride;
+                network.capture(&mut self.accumulators[top..], us, piece, from, to, them, victim, captured_sq);
+            }
         } else {
             if captured != EMPTY {
                 self.remove(them, captured as usize, captured_sq);
