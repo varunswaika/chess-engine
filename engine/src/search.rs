@@ -231,8 +231,8 @@ impl Searcher {
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             reductions,
-            moves: (0..MAX_PLY).map(|_| MoveList::new()).collect(),
-            scores: vec![[0i32; 256]; MAX_PLY],
+            moves: (0..2 * MAX_PLY).map(|_| MoveList::new()).collect(),
+            scores: vec![[0i32; 256]; 2 * MAX_PLY],
             nodes: 0,
             node_limit: u64::MAX,
             deadline: f64::INFINITY,
@@ -605,6 +605,8 @@ impl Searcher {
         let pv_node = beta - alpha > 1;
         let excluded = self.excluded;
         self.excluded = Move::NONE;
+        // An excluded-move singular probe runs at this ply while the parent node still owns its move list; give it a second bank of slots.
+        let slot = if excluded == Move::NONE { ply } else { MAX_PLY + ply };
         self.pv_len[ply] = 0;
 
         if !root {
@@ -761,13 +763,13 @@ impl Searcher {
             depth -= 1;
         }
 
-        self.moves[ply].clear();
-        generate(pos, &mut self.moves[ply], false);
+        self.moves[slot].clear();
+        generate(pos, &mut self.moves[slot], false);
         if root && !self.root_filter.is_empty() {
             let allowed = self.root_filter;
-            self.moves[ply].retain(|m| allowed.as_slice().contains(&m));
+            self.moves[slot].retain(|m| allowed.as_slice().contains(&m));
         }
-        let list_len = self.moves[ply].len();
+        let list_len = self.moves[slot].len();
         if list_len == 0 {
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
@@ -775,8 +777,8 @@ impl Searcher {
             let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
             score_moves(
                 pos,
-                &self.moves[ply],
-                &mut self.scores[ply],
+                &self.moves[slot],
+                &mut self.scores[slot],
                 tt_move,
                 ply,
                 self.killers[ply],
@@ -807,7 +809,7 @@ impl Searcher {
         let mut singular_quiet_lmr = false;
 
         for i in 0..list_len {
-            let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
+            let m = pick_next(self.moves[slot].as_mut_slice(), &mut self.scores[slot], i);
             if m == excluded {
                 continue;
             }
@@ -853,13 +855,9 @@ impl Searcher {
                 let singular_depth = (depth - 1) / 2;
                 let saved_eval = self.evals[ply];
                 let saved_pv_len = self.pv_len[ply];
-                let saved_moves = self.moves[ply];
-                let saved_scores = self.scores[ply];
                 self.excluded = m;
                 let value = self.negamax(pos, singular_depth, singular_beta - 1, singular_beta, ply, false, cut_node);
                 self.excluded = Move::NONE;
-                self.moves[ply] = saved_moves;
-                self.scores[ply] = saved_scores;
                 self.evals[ply] = saved_eval;
                 self.pv_len[ply] = saved_pv_len;
                 if self.aborted {
@@ -913,7 +911,7 @@ impl Searcher {
                 // depth. Only a surprise is searched again properly.
                 let mut reduction = 0;
                 if depth >= 3 && searched >= 2 && quiet && !in_check && !gives_check {
-                    let killer = self.scores[ply][i] >= KILLER_SCORE - 1;
+                    let killer = self.scores[slot][i] >= KILLER_SCORE - 1;
                     reduction = self.late_move_reduction(
                         depth,
                         searched as i32,
