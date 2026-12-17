@@ -120,7 +120,9 @@ impl Table {
         let key = Self::key(hash);
         let generation = self.generation;
         for entry in &mut self.buckets[index].entries {
-            if !entry.is_empty() && entry.key == key {
+            // Compare the key first so probes that miss the bucket's other
+            // entries do not touch their metadata.
+            if entry.key == key && !entry.is_empty() {
                 // A hit in this search is still useful: refresh its age.
                 entry.meta = (entry.meta & !GENERATION_MASK) | generation;
                 return Some(*entry);
@@ -138,7 +140,7 @@ impl Table {
         let (score, eval) = (score as i16, eval as i16);
         let depth8 = depth.clamp(0, u8::MAX as i32) as u8;
 
-        if let Some(slot) = bucket.entries.iter().position(|e| !e.is_empty() && e.key == key) {
+        if let Some(slot) = bucket.entries.iter().position(|e| e.key == key && !e.is_empty()) {
             let old = bucket.entries[slot];
             // Keep a known best move when the new search found none.
             let best = if best == Move::NONE { old.best } else { best };
