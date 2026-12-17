@@ -749,6 +749,7 @@ impl Searcher {
         let mut quiet_count = 0;
         let mut captures = [Move::NONE; 64];
         let mut capture_count = 0;
+        let mut singular_quiet_lmr = false;
 
         for i in 0..list_len {
             let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
@@ -782,7 +783,6 @@ impl Searcher {
             }
 
             let mut extension = 0;
-            let mut singular_quiet_lmr = false;
             let mut new_depth = depth - 1;
             if !root
                 && ply < self.iteration_depth as usize * 2
@@ -831,6 +831,19 @@ impl Searcher {
 
             let moved = pos.board[m.from()] as usize;
             let root_nodes_before = self.nodes;
+            let quiet_history = if quiet && searched > 0 && depth >= 3 && !in_check {
+                quiet_score(
+                    pos,
+                    m,
+                    ply,
+                    &self.history,
+                    &self.piece_history,
+                    &self.continuation,
+                    &self.played,
+                )
+            } else {
+                0
+            };
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             let gives_check = pos.in_check();
@@ -843,18 +856,17 @@ impl Searcher {
                 // depth. Only a surprise is searched again properly.
                 let mut reduction = 0;
                 if depth >= 3 && searched >= 2 && quiet && !in_check && !gives_check {
-                    // More for late moves at high depth; less in the main
-                    // line, for killers, and for moves with a good record.
-                    reduction = self.reductions[depth.min(63) as usize * 64 + searched.min(63) as usize];
-                    reduction -= pv_node as i32;
-                    reduction += !improving as i32;
-                    reduction -= self.history[Self::history_index(side, m)] / (HISTORY_MAX / 2);
-                    reduction -= (self.scores[ply][i] >= KILLER_SCORE - 1) as i32;
-                    reduction -= singular_quiet_lmr as i32;
-                    // Where a cutoff is expected, a late quiet move is
-                    // unlikely to be the one that gives it.
-                    reduction += cut_node as i32;
-                    reduction = reduction.clamp(0, depth - 2);
+                    let killer = self.scores[ply][i] >= KILLER_SCORE - 1;
+                    reduction = self.late_move_reduction(
+                        depth,
+                        searched as i32,
+                        pv_node,
+                        cut_node,
+                        improving,
+                        quiet_history,
+                        killer,
+                        singular_quiet_lmr,
+                    );
                 }
                 score = -self.negamax(pos, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
                 if score > alpha && reduction > 0 {
@@ -945,6 +957,34 @@ impl Searcher {
             }
         }
         best
+    }
+
+    /// Reduction in plies for a late quiet move. The base grows with depth
+    /// and move count; good combined quiet history, killers and a singular
+    /// quiet table move reduce it, while cut nodes and non-improving
+    /// positions increase it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn late_move_reduction(
+        &self,
+        depth: i32,
+        count: i32,
+        pv_node: bool,
+        cut_node: bool,
+        improving: bool,
+        quiet_history: i32,
+        killer: bool,
+        singular_quiet: bool,
+    ) -> i32 {
+        let mut reduction = self.reductions[depth.min(63) as usize * 64 + count.min(63) as usize];
+        reduction -= pv_node as i32;
+        reduction += !improving as i32;
+        // quiet_score weighs six history terms, each bounded by HISTORY_MAX.
+        reduction -= (quiet_history / (HISTORY_MAX * 3)).clamp(-2, 2);
+        reduction -= killer as i32;
+        reduction -= singular_quiet as i32;
+        reduction += cut_node as i32;
+        reduction.clamp(0, depth - 2)
     }
 
     /// ProbCut: search captures and queen promotions with a null window
@@ -1647,6 +1687,28 @@ mod tests {
         assert!(!double_extension_allowed(109, 130, false, 11));
         assert!(!double_extension_allowed(100, 130, true, 11));
         assert!(!double_extension_allowed(100, 130, false, 12));
+    }
+
+    #[test]
+    fn late_move_reduction_uses_combined_history_and_context() {
+        let searcher = Searcher::new(1);
+        let base = |history, pv, cut, improving, killer, singular| {
+            searcher.late_move_reduction(8, 10, pv, cut, improving, history, killer, singular)
+        };
+        let normal = base(0, false, false, true, false, false);
+        assert!(base(HISTORY_MAX * 6, false, false, true, false, false) < normal);
+        assert!(base(-HISTORY_MAX * 6, false, false, true, false, false) > normal);
+        assert!(base(0, true, false, true, false, false) < normal);
+        assert!(base(0, false, true, true, false, false) > normal);
+        assert!(base(0, false, false, false, false, false) > normal);
+        assert!(base(0, false, false, true, true, false) < normal);
+        assert!(base(0, false, false, true, false, true) < normal);
+        for depth in 2..=20 {
+            for count in 2..=30 {
+                let r = searcher.late_move_reduction(depth, count, false, false, true, 0, false, false);
+                assert!((0..=depth - 2).contains(&r), "depth {depth}, count {count}: {r}");
+            }
+        }
     }
 
     #[test]
