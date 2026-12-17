@@ -225,16 +225,42 @@ impl Network {
         }
     }
 
+    /// Dot product of one accumulator half with its output weights, fixed at
+    /// a compile-time width when the common width 64 is used.
+    #[inline]
+    fn dot<const H: usize>(values: &[i16], weights: &[i16]) -> i32 {
+        let values: &[i16; H] = values[..H].try_into().expect("output slice width");
+        let weights: &[i16; H] = weights[..H].try_into().expect("output slice width");
+        let mut sum = 0i32;
+        for i in 0..H {
+            sum += (values[i] as i32).clamp(0, QA) * weights[i] as i32;
+        }
+        sum
+    }
+
     /// Centipawns for the side to move.
     #[inline]
     pub fn evaluate(&self, accumulator: &[i16], side: usize) -> i32 {
         let hidden = self.hidden();
         let mut sum = 0i64;
-        let weights = &self.output_weights[..2 * hidden];
-        for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
-            let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
-            for (a, w) in half.iter().zip(weights) {
-                sum += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
+        if hidden == 64 {
+            let (first, second) = if side == WHITE {
+                (&accumulator[..64], &accumulator[64..128])
+            } else {
+                (&accumulator[64..128], &accumulator[..64])
+            };
+            let first = Self::dot::<64>(first, &self.output_weights[..64]);
+            let second = Self::dot::<64>(second, &self.output_weights[64..128]);
+            sum = first as i64 + second as i64;
+        } else {
+            let weights = &self.output_weights[..2 * hidden];
+            for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
+                let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
+                let mut partial = 0i32;
+                for (a, w) in half.iter().zip(weights) {
+                    partial += (*a as i32).clamp(0, QA) * *w as i32;
+                }
+                sum += partial as i64;
             }
         }
         // 64-bit is enough: the sum is at most 2 * 256 * 255 * 32767 and
