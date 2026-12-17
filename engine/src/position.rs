@@ -349,12 +349,17 @@ impl Position {
         self.pieces[piece] |= bit(sq);
         self.colours[colour] |= bit(sq);
         self.board[sq] = piece as u8;
+        // Taking a move back restores hash, sums and accumulators from the
+        // undo record, so only the board needs changing here.
+        if self.undoing {
+            return;
+        }
         self.hash ^= piece_key(colour, piece, sq);
         let (mg, eg) = piece_square(colour, piece, sq);
         self.mg += mg;
         self.eg += eg;
         self.phase += PHASE_WEIGHT[piece];
-        if !self.undoing && !self.accumulators.is_empty() {
+        if !self.accumulators.is_empty() {
             let network = network().expect("an accumulator needs an installed network");
             let top = self.accumulators.len() - 2 * network.hidden();
             network.add(&mut self.accumulators[top..], colour, piece, sq);
@@ -366,12 +371,15 @@ impl Position {
         self.pieces[piece] ^= bit(sq);
         self.colours[colour] ^= bit(sq);
         self.board[sq] = EMPTY;
+        if self.undoing {
+            return;
+        }
         self.hash ^= piece_key(colour, piece, sq);
         let (mg, eg) = piece_square(colour, piece, sq);
         self.mg -= mg;
         self.eg -= eg;
         self.phase -= PHASE_WEIGHT[piece];
-        if !self.undoing && !self.accumulators.is_empty() {
+        if !self.accumulators.is_empty() {
             let network = network().expect("an accumulator needs an installed network");
             let top = self.accumulators.len() - 2 * network.hidden();
             network.remove(&mut self.accumulators[top..], colour, piece, sq);
