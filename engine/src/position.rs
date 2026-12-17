@@ -466,8 +466,8 @@ impl Position {
             self.ep = NO_SQUARE;
         }
         self.halfmove = self.halfmove.saturating_add(1);
-        if captured == EMPTY && piece != PAWN && kind == Move::QUIET {
-            // A quiet move of a non-pawn piece: update board, hash, sums and
+        if kind <= Move::DOUBLE_PUSH {
+            // A quiet move or pawn push: update board, hash, sums and
             // accumulator in one pass.
             let masks = bit(from) | bit(to);
             self.pieces[piece] ^= masks;
