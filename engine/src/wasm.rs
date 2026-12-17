@@ -19,7 +19,7 @@ use crate::movegen::legal_moves;
 use crate::notation::{line_to_san, move_to_san, move_to_uci};
 use crate::position::{Move, Position};
 use crate::search::{Limits, Searcher};
-use crate::uci::{mate_in, parse_go, search_limits};
+use crate::uci::{mate_in, parse_go, search_limits_at_ply};
 
 static BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static SEARCHER: Mutex<Option<Searcher>> = Mutex::new(None);
@@ -80,7 +80,7 @@ pub fn describe_json(pos: &mut Position) -> String {
 /// notation and `san` the same line in algebraic.
 pub fn go_json(searcher: &mut Searcher, pos: &mut Position, parameters: &str) -> String {
     let tokens: Vec<&str> = parameters.split_whitespace().collect();
-    let limits = search_limits(&parse_go(&tokens), pos.side);
+    let limits = search_limits_at_ply(&parse_go(&tokens), pos.side, pos.game_ply());
     search_json(searcher, pos, &limits)
 }
 

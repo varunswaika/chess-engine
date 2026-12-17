@@ -548,6 +548,12 @@ impl Position {
         self.stack.len()
     }
 
+    /// Plies from the start of the game according to the fullmove counter
+    /// and side to move, as Stockfish's game_ply.
+    pub fn game_ply(&self) -> usize {
+        (self.fullmove.saturating_sub(1) as usize) * 2 + self.side
+    }
+
     /// True when the last move played captured a piece (including en passant).
     pub fn last_move_was_capture(&self) -> bool {
         self.stack.last().is_some_and(|undo| undo.captured != EMPTY)

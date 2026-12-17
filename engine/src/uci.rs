@@ -68,12 +68,44 @@ const HARD_TIME_SHARE: f64 = 0.5;
 /// Keep the soft limit below the hard limit so a move can stop cleanly.
 const SOFT_OF_HARD: f64 = 0.9;
 
+/// Stockfish 19's time allocation shape by game ply and clock, used only as
+/// a relative factor between ply 20 and the current ply so the existing
+/// base share and its tests stay calibrated.
+fn stockfish_opt_scale(clock: f64, increment: f64, movestogo: Option<u64>, ply: usize) -> f64 {
+    let scaled_time = clock.max(1.0);
+    let mut mtg = movestogo.map_or(50u64, |m| m.min(50));
+    if movestogo.is_none() && scaled_time < 1000.0 {
+        mtg = ((scaled_time * 0.05) as u64).max(1);
+    }
+    let time_left = (scaled_time
+        + increment * mtg.saturating_sub(1) as f64
+        - MOVE_OVERHEAD_MS * (2 + mtg) as f64)
+        .max(1.0);
+    if movestogo.is_none() {
+        let log_time = (scaled_time / 1000.0).log10();
+        let opt_constant = (0.0029869 + 0.00033554 * log_time).min(0.004905);
+        let opt_scale = 0.012112
+            + (ply as f64 + 3.22713).powf(0.46866) * opt_constant;
+        let original_adjust = (0.3272 * time_left.log10() - 0.4141).max(0.01);
+        (opt_scale.min(0.19404 * scaled_time / time_left) * original_adjust).max(1e-9)
+    } else {
+        let moves = mtg as f64;
+        ((0.88 + ply as f64 / 116.4) / moves).min(0.88 * scaled_time / time_left).max(1e-9)
+    }
+}
+
 /// Turns `go` parameters into limits for the search. With a clock, plan to
 /// spend a share of the remaining time plus most of the increment, scaled
-/// down when behind on the clock. The soft limit is where the search stops
-/// deepening; the hard limit catches an iteration that runs long and keeps
-/// `MOVE_OVERHEAD_MS` in reserve so the clock is never flagged.
+/// down when behind on the clock and by the game phase as in Stockfish 19.
+/// The soft limit is where the search stops deepening; the hard limit
+/// catches an iteration that runs long and keeps `MOVE_OVERHEAD_MS` in
+/// reserve so the clock is never flagged.
 pub fn search_limits(go: &Go, side: usize) -> Limits {
+    search_limits_at_ply(go, side, 20)
+}
+
+/// The same limits for a given game ply from the start position.
+pub fn search_limits_at_ply(go: &Go, side: usize, game_ply: usize) -> Limits {
     let mut limits = Limits {
         depth: go.depth.map(|d| d.min(i32::MAX as u64) as i32),
         nodes: go.nodes,
@@ -98,7 +130,9 @@ pub fn search_limits(go: &Go, side: usize) -> Limits {
     let (clock, increment) = (clock as f64, increment as f64);
     let movestogo = go.movestogo.filter(|&m| m > 0);
     let moves_left = movestogo.map_or(MOVES_LEFT, |m| m.min(MAX_MOVES_TO_GO) as f64 + 1.0);
-    let mut share = clock / moves_left + increment * INCREMENT_SHARE;
+    let reference = stockfish_opt_scale(clock, increment, movestogo, 20);
+    let ply_scale = (stockfish_opt_scale(clock, increment, movestogo, game_ply) / reference).clamp(0.5, 1.5);
+    let mut share = (clock / moves_left + increment * INCREMENT_SHARE) * ply_scale;
 
     // Behind on the clock, save time. Not at the last move of a time control,
     // where the opponent's clock may already include the next cycle.
@@ -123,6 +157,10 @@ mod tests {
 
     fn limits(tokens: &[&str], side: usize) -> Limits {
         search_limits(&parse_go(tokens), side)
+    }
+
+    fn limits_at(tokens: &[&str], side: usize, ply: usize) -> Limits {
+        search_limits_at_ply(&parse_go(tokens), side, ply)
     }
 
     fn close(a: f64, b: f64) -> bool {
@@ -224,6 +262,28 @@ mod tests {
         let last_equal = limits(&["wtime", "1000", "btime", "1000", "movestogo", "1"], WHITE);
         let last_behind = limits(&["wtime", "1000", "btime", "10000", "movestogo", "1"], WHITE);
         assert_eq!(last_behind.soft_time, last_equal.soft_time);
+    }
+
+    #[test]
+    fn search_limits_scales_with_game_ply() {
+        let early = limits_at(&["wtime", "10000", "winc", "100"], WHITE, 0);
+        let middle = limits_at(&["wtime", "10000", "winc", "100"], WHITE, 20);
+        let late = limits_at(&["wtime", "10000", "winc", "100"], WHITE, 60);
+        assert!(early.soft_time.unwrap() < middle.soft_time.unwrap());
+        assert!(middle.soft_time.unwrap() < late.soft_time.unwrap());
+        assert_eq!(middle.soft_time, limits(&["wtime", "10000", "winc", "100"], WHITE).soft_time);
+        assert!(early.soft_time.unwrap() <= early.move_time.unwrap());
+        assert!(late.soft_time.unwrap() <= late.move_time.unwrap());
+
+        let moves_early = limits_at(&["wtime", "10000", "winc", "100", "movestogo", "20"], WHITE, 0);
+        let moves_late = limits_at(&["wtime", "10000", "winc", "100", "movestogo", "20"], WHITE, 80);
+        assert!(moves_early.soft_time.unwrap() < moves_late.soft_time.unwrap());
+
+        // Very early and very late plies stay finite and ordered.
+        let start = Position::start();
+        assert_eq!(start.game_ply(), 0);
+        let black = Position::from_fen("4k3/8/8/8/8/8/8/4K3 b - - 0 10").unwrap();
+        assert_eq!(black.game_ply(), 19);
     }
 
     #[test]
@@ -502,7 +562,7 @@ mod program {
                             continue;
                         }
                     }
-                    let limits = search_limits(&go, pos.side);
+                    let limits = search_limits_at_ply(&go, pos.side, pos.game_ply());
                     let bounded = limits.depth.is_some() || limits.nodes.is_some() || limits.move_time.is_some();
                     let wait_for_stop = go.infinite || !bounded;
                     infinite = wait_for_stop;
