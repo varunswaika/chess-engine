@@ -66,7 +66,17 @@ impl Default for MoveList {
 
 /// All legal moves. With `captures_only`, just captures and queen
 /// promotions, which is what the quiescence search wants.
+#[inline]
 pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
+    if captures_only {
+        generate_inner::<true>(pos, list);
+    } else {
+        generate_inner::<false>(pos, list);
+    }
+}
+
+#[inline(always)]
+fn generate_inner<const CAPTURES_ONLY: bool>(pos: &Position, list: &mut MoveList) {
     let (us, them) = (pos.side, pos.side ^ 1);
     let (ours, theirs) = (pos.colours[us], pos.colours[them]);
     let occupied = ours | theirs;
@@ -90,7 +100,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
         }
     }
 
-    let wanted = if captures_only { theirs } else { !0 };
+    let wanted = if CAPTURES_ONLY { theirs } else { !0 };
     let kind = |to: usize| if theirs & bit(to) != 0 { Move::CAPTURE } else { Move::QUIET };
 
     // King moves are tested with the king lifted off the board, so that it
@@ -98,7 +108,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
     let without_king = occupied ^ bit(king);
     for to in bits(king_attacks(king) & !ours & wanted) {
         if pos.attackers_to_colour(to, without_king, them) == 0 {
-            list.push(king, to, kind(to));
+            list.push(king, to, if CAPTURES_ONLY { Move::CAPTURE } else { kind(to) });
         }
     }
     if checkers & checkers.wrapping_sub(1) != 0 {
@@ -113,17 +123,17 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
     // A pinned knight can never stay on its line.
     for from in bits(pos.pieces[KNIGHT] & ours & !pinned) {
         for to in bits(knight_attacks(from) & target) {
-            list.push(from, to, kind(to));
+            list.push(from, to, if CAPTURES_ONLY { Move::CAPTURE } else { kind(to) });
         }
     }
     for from in bits((pos.pieces[BISHOP] | pos.pieces[QUEEN]) & ours) {
         for to in bits(bishop_attacks(from, occupied) & target & pin_line(from)) {
-            list.push(from, to, kind(to));
+            list.push(from, to, if CAPTURES_ONLY { Move::CAPTURE } else { kind(to) });
         }
     }
     for from in bits((pos.pieces[ROOK] | pos.pieces[QUEEN]) & ours) {
         for to in bits(rook_attacks(from, occupied) & target & pin_line(from)) {
-            list.push(from, to, kind(to));
+            list.push(from, to, if CAPTURES_ONLY { Move::CAPTURE } else { kind(to) });
         }
     }
 
@@ -135,7 +145,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
             return;
         }
         // Under-promotions are never worth looking at in quiescence.
-        let lowest = if captures_only { QUEEN } else { KNIGHT };
+        let lowest = if CAPTURES_ONLY { QUEEN } else { KNIGHT };
         for piece in (lowest..=QUEEN).rev() {
             list.push(from, to, kind | Move::PROMOTION | (piece - KNIGHT) as u16);
         }
@@ -147,10 +157,10 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
         }
         let to = forward(from);
         if occupied & bit(to) == 0 {
-            if allowed & bit(to) != 0 && (!captures_only || from / 8 == last_rank) {
+            if allowed & bit(to) != 0 && (!CAPTURES_ONLY || from / 8 == last_rank) {
                 push_pawn(list, from, to, Move::QUIET);
             }
-            if !captures_only && from / 8 == start_rank {
+            if !CAPTURES_ONLY && from / 8 == start_rank {
                 let to = forward(to);
                 if occupied & bit(to) == 0 && allowed & bit(to) != 0 {
                     list.push(from, to, Move::DOUBLE_PUSH);
@@ -171,7 +181,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
 
     // Castling: not out of check, not through an attacked square, and with
     // nothing between king and rook.
-    if !captures_only && checkers == 0 {
+    if !CAPTURES_ONLY && checkers == 0 {
         let rights = pos.castling >> (2 * us);
         let safe = |sq: usize| pos.attackers_to_colour(sq, occupied, them) == 0;
         if rights & 1 != 0 && occupied & (0b11 << (king + 1)) == 0 && safe(king + 1) && safe(king + 2) {
