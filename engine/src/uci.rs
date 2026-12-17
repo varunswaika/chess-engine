@@ -374,7 +374,7 @@ mod program {
     use crate::clock::now_ms;
     use crate::explain::{explain, explain_text};
     use crate::movegen::perft;
-    use crate::search::Searcher;
+    use crate::search::{Searcher, MAX_THREADS};
     use std::io::BufRead;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -421,6 +421,10 @@ mod program {
     ) {
         if name.eq_ignore_ascii_case("hash") {
             searcher.resize(value.parse().unwrap_or(DEFAULT_HASH).clamp(1, 4096));
+        } else if name.eq_ignore_ascii_case("threads") {
+            if let Ok(threads) = value.trim().parse::<usize>() {
+                searcher.set_threads(threads);
+            }
         } else if name.eq_ignore_ascii_case("evalfile") {
             // A network replaces the hand-written evaluation for positions
             // set up from now on.
@@ -512,6 +516,7 @@ mod program {
                     println!("id name {ENGINE_NAME}");
                     println!("id author {ENGINE_AUTHOR}");
                     println!("option name Hash type spin default {DEFAULT_HASH} min 1 max 4096");
+                    println!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
                     println!("option name EvalFile type string default <empty>");
                     println!("option name BookFile type string default <empty>");
                     println!("option name BookDepth type spin default {DEFAULT_BOOK_DEPTH} min 0 max {MAX_BOOK_DEPTH}");
@@ -608,11 +613,14 @@ mod program {
         match args.first().map(String::as_str) {
             Some("bench") => {
                 let mut depth = 10;
+                let mut threads = 1;
                 let mut eval_file = None;
                 let mut rest = args[1..].iter();
                 while let Some(arg) = rest.next() {
                     if arg == "--eval" {
                         eval_file = rest.next().map(String::as_str);
+                    } else if arg == "--threads" {
+                        threads = rest.next().and_then(|value| value.parse().ok()).unwrap_or(1);
                     } else if let Ok(parsed) = arg.parse() {
                         depth = parsed;
                     }
@@ -627,7 +635,9 @@ mod program {
                         }
                     }
                 }
-                let (nodes, time) = bench(&mut Searcher::new(DEFAULT_HASH), depth);
+                let mut searcher = Searcher::new(DEFAULT_HASH);
+                searcher.set_threads(threads);
+                let (nodes, time) = bench(&mut searcher, depth);
                 println!(
                     "{nodes} nodes, {:.0} ms, {:.0} nodes per second",
                     time,

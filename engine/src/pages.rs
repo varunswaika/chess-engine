@@ -6,6 +6,22 @@
 
 /// Allocates `len` copies of `value`, advising huge pages when the buffer is
 /// large enough to benefit.
+/// Allocates `len` values produced by `make`, advising huge pages when the
+/// buffer is large enough to benefit.
+pub(crate) fn large_vec_with<T>(len: usize, mut make: impl FnMut() -> T) -> Vec<T> {
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = len.saturating_mul(std::mem::size_of::<T>());
+        if bytes >= 2 * 1024 * 1024 {
+            let mut vector: Vec<T> = Vec::with_capacity(len);
+            advise_huge_pages(vector.as_mut_ptr().cast::<u8>(), bytes);
+            vector.resize_with(len, &mut make);
+            return vector;
+        }
+    }
+    (0..len).map(|_| make()).collect()
+}
+
 pub(crate) fn large_vec<T: Clone>(len: usize, value: T) -> Vec<T> {
     #[cfg(target_os = "linux")]
     {

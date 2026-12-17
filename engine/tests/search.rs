@@ -329,3 +329,135 @@ fn clock_limits_always_finish_with_a_legal_move() {
         assert!(chess::notation::find_move(&Position::start(), &text).is_some(), "{tokens:?}");
     }
 }
+
+#[test]
+fn threads_setting_clamps_and_threads_one_matches_the_single_thread_bench() {
+    let mut searcher = Searcher::new(4);
+    assert_eq!(searcher.threads(), 1);
+    searcher.set_threads(0);
+    assert_eq!(searcher.threads(), 1);
+    searcher.set_threads(4);
+    assert_eq!(searcher.threads(), 4);
+    searcher.set_threads(1000);
+    assert_eq!(searcher.threads(), chess::search::MAX_THREADS);
+    searcher.set_threads(1);
+    assert_eq!(searcher.threads(), 1);
+
+    let reference = chess::uci::bench(&mut Searcher::new(64), 6).0;
+    assert_eq!(reference, 11912);
+    let mut explicit = Searcher::new(64);
+    explicit.set_threads(1);
+    assert_eq!(chess::uci::bench(&mut explicit, 6).0, reference);
+    explicit.set_threads(4);
+    explicit.set_threads(1);
+    assert_eq!(chess::uci::bench(&mut explicit, 6).0, reference);
+
+    let mut mixed = Searcher::new(64);
+    mixed.set_threads(4);
+    let mut pos = Position::start();
+    mixed.search(&mut pos, &depth(4), &mut |_| {});
+    mixed.set_threads(1);
+    assert_eq!(chess::uci::bench(&mut mixed, 6).0, reference);
+}
+
+#[test]
+fn threads_resize_clear_and_switch_cleanup() {
+    let mut searcher = Searcher::new(4);
+    searcher.set_threads(4);
+    let mut pos = Position::start();
+    assert!(searcher.search(&mut pos, &depth(3), &mut |_| {}).best.is_some());
+    searcher.clear();
+    searcher.resize(2);
+    assert!(searcher.search(&mut pos, &depth(3), &mut |_| {}).best.is_some());
+    searcher.set_threads(2);
+    assert!(searcher.search(&mut pos, &depth(3), &mut |_| {}).best.is_some());
+    searcher.set_threads(1);
+    let out = searcher.search(&mut pos, &depth(3), &mut |_| {});
+    assert!(out.best.is_some());
+    assert_eq!(searcher.threads(), 1);
+}
+
+#[test]
+fn threads_two_and_four_search_smoke() {
+    for threads in [2usize, 4] {
+        let mut searcher = Searcher::new(4);
+        searcher.set_threads(threads);
+        let mut mate = Position::from_fen("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1").unwrap();
+        let mut depths = Vec::new();
+        let out = searcher.search(&mut mate, &depth(6), &mut |info| depths.push(info.depth));
+        assert_eq!(move_to_uci(out.best.unwrap()), "a1a8", "threads {threads}");
+        assert_eq!(out.info.score, MATE - 1);
+        assert!(out.info.nodes > 0);
+        assert!(depths.windows(2).all(|pair| pair[0] < pair[1]), "threads {threads}: {depths:?}");
+
+        let mut pos = Position::start();
+        let mut depths = Vec::new();
+        let out = searcher.search(&mut pos, &depth(5), &mut |info| depths.push(info.depth));
+        let m = out.best.unwrap();
+        assert!(chess::notation::find_move(&pos, &move_to_uci(m)).is_some(), "threads {threads}");
+        assert!(out.info.nodes > 0);
+        assert!(!depths.is_empty());
+        assert!(depths.windows(2).all(|pair| pair[0] < pair[1]), "threads {threads}: {depths:?}");
+
+        let tight =
+            [Limits { nodes: Some(128), ..Limits::default() }, Limits { move_time: Some(0.0), ..Limits::default() }];
+        for limits in tight {
+            let mut pos = Position::start();
+            let out = searcher.search(&mut pos, &limits, &mut |_| {});
+            let m = out.best.unwrap();
+            assert!(chess::notation::find_move(&pos, &move_to_uci(m)).is_some(), "threads {threads} {limits:?}");
+        }
+    }
+}
+
+#[test]
+fn threads_stop_ends_all_workers() {
+    let mut searcher = Searcher::new(4);
+    searcher.set_threads(4);
+    let stop = searcher.stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut pos = Position::start();
+        let limits = Limits { move_time: Some(10_000.0), ..Limits::default() };
+        let started = Instant::now();
+        let outcome = searcher.search(&mut pos, &limits, &mut |_| {});
+        (outcome, started.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (outcome, elapsed) = handle.join().expect("search thread");
+    assert!(elapsed < Duration::from_secs(5), "threads took {elapsed:?}");
+    assert!(outcome.info.nodes > 0);
+    let m = outcome.best.expect("a legal move");
+    assert!(chess::notation::find_move(&Position::start(), &move_to_uci(m)).is_some());
+}
+
+#[test]
+fn concurrent_searches_on_separate_searchers_stay_legal() {
+    let fens = [
+        START_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1",
+    ];
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(fens.len()));
+    let handles: Vec<_> = fens
+        .into_iter()
+        .enumerate()
+        .map(|(i, fen)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut searcher = Searcher::new(4);
+                searcher.set_threads(if i % 2 == 0 { 2 } else { 4 });
+                let mut pos = Position::from_fen(fen).unwrap();
+                barrier.wait();
+                let outcome = searcher.search(&mut pos, &depth(4), &mut |_| {});
+                let m = outcome.best.expect("a legal move");
+                assert!(chess::notation::find_move(&pos, &move_to_uci(m)).is_some(), "{fen}");
+                outcome.info.nodes
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert!(handle.join().expect("search thread") > 0);
+    }
+}

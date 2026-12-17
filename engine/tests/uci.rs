@@ -50,6 +50,7 @@ fn handshake_a_mate_score_and_repetition_history_from_the_move_list() {
     let mut engine = Engine::start();
     engine.send("uci");
     engine.wait_for("uciok");
+    assert!(engine.lines.iter().any(|l| l == "option name Threads type spin default 1 min 1 max 64"));
     assert!(engine.lines.iter().any(|l| l == "option name SyzygyPath type string default <empty>"));
     assert!(engine.lines.iter().any(|l| l == "option name SyzygyProbeLimit type spin default 7 min 0 max 7"));
     assert!(engine.lines.iter().any(|l| l == "option name Syzygy50MoveRule type check default true"));
@@ -323,4 +324,62 @@ fn an_unbounded_go_ends_at_end_of_input() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn threads_option_parses_and_searches_with_helpers() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.wait_for("uciok");
+    assert!(engine.lines.iter().any(|l| l == "option name Threads type spin default 1 min 1 max 64"));
+    engine.send("setoption name Threads value not-a-number");
+    engine.send("setoption name Threads value 0");
+    engine.send("setoption name Threads value 100");
+    engine.send("setoption name Threads value 4");
+    engine.send("setoption name Threads value 100");
+    engine.send("setoption name Threads value 4");
+    engine.send("isready");
+    engine.wait_for("readyok");
+
+    engine.send("position fen 6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1");
+    engine.send("go depth 4");
+    assert_eq!(engine.wait_for("bestmove"), "bestmove a1a8");
+    assert!(engine.lines.iter().any(|l| l.contains("score mate 1")));
+
+    let start = Position::start();
+    engine.send("position startpos");
+    engine.send("go movetime 120");
+    let reply = engine.wait_for("bestmove");
+    assert!(find_move(&start, reply.trim_start_matches("bestmove ")).is_some(), "{reply}");
+    engine.send("quit");
+    engine.end();
+}
+
+#[test]
+fn threads_stop_during_infinite_search_reports_a_legal_move() {
+    let mut engine = Engine::start();
+    engine.send("setoption name Threads value 4");
+    engine.send("position startpos moves e2e4");
+    engine.send("go infinite");
+    engine.wait_for("info depth 6");
+    engine.send("isready");
+    engine.wait_for("readyok");
+    let bestmoves = engine.lines.iter().filter(|l| l.starts_with("bestmove")).count();
+    assert_eq!(bestmoves, 0, "still searching");
+    let started = Instant::now();
+    engine.send("stop");
+    let reply = engine.wait_for("bestmove");
+    assert!(started.elapsed().as_millis() < 1000);
+    let pos = chess::uci::parse_position(&["startpos", "moves", "e2e4"]).unwrap();
+    assert!(find_move(&pos, reply.trim_start_matches("bestmove ")).is_some(), "{reply}");
+    engine.send("quit");
+    engine.end();
+}
+
+#[test]
+fn bench_command_accepts_a_thread_count() {
+    let output = Command::new(env!("CARGO_BIN_EXE_uci")).args(["bench", "4", "--threads", "2"]).output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("nodes,") && text.contains("nodes per second"), "{text}");
 }

@@ -3,7 +3,7 @@
 //! Each pruning and reduction idea here was kept because it won a self-play
 //! match against the version without it; STRENGTH.md has the numbers.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::bitboard::*;
@@ -16,6 +16,8 @@ use crate::tt::{Entry, Table, EXACT, LOWER, UPPER};
 
 pub const MATE: i32 = 32000;
 pub const MAX_PLY: usize = 128;
+/// Largest UCI `Threads` option value: the main thread plus 63 helpers.
+pub const MAX_THREADS: usize = 64;
 /// Scores beyond this are "mate in n", not material.
 pub const MATE_BOUND: i32 = MATE - 2 * MAX_PLY as i32;
 /// Marks a ply with no static evaluation because it is in check or near the root.
@@ -106,7 +108,21 @@ pub struct Outcome {
 pub struct Searcher {
     /// Set from another thread to end the search early.
     pub stop: Arc<AtomicBool>,
-    tt: Table,
+    tt: Arc<Table>,
+    /// Configured Lazy SMP workers, including the main worker.
+    threads: usize,
+    /// Worker index: zero for the main worker and single-thread searches.
+    thread_id: usize,
+    /// Tie-break seed for helper move ordering; zero keeps the first best.
+    tie_seed: u64,
+    /// Set for helpers when the main search finishes.
+    smp_abort: Option<Arc<AtomicBool>>,
+    /// Shared helper node total for the current multi-threaded search.
+    smp_nodes: Option<Arc<AtomicU64>>,
+    /// Helper nodes already added to `smp_nodes`.
+    flushed_nodes: u64,
+    /// Idle helpers kept between searches, sharing this searcher's table.
+    helper_pool: Vec<Box<Searcher>>,
     /// Quiet history by side, from and to (butterfly).
     history: Vec<i16>,
     /// Quiet history by side, moved piece and target square (piece-to).
@@ -168,6 +184,14 @@ pub struct Searcher {
     /// reduction, carried between moves as in Stockfish's time manager.
     previous_score: Option<i32>,
     previous_time_reduction: f64,
+}
+
+struct SignalOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SignalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 const NO_COUNTER: usize = usize::MAX;
@@ -232,6 +256,12 @@ fn double_extension_allowed(value: i32, singular_beta: i32, pv_node: bool, doubl
 
 impl Searcher {
     pub fn new(hash_megabytes: usize) -> Searcher {
+        let tt = Arc::new(Table::new(hash_megabytes));
+        let stop = Arc::new(AtomicBool::new(false));
+        Self::with_shared(tt, stop)
+    }
+
+    fn with_shared(tt: Arc<Table>, stop: Arc<AtomicBool>) -> Searcher {
         let mut reductions = vec![0; 64 * 64];
         for depth in 1..64 {
             for count in 1..64 {
@@ -239,8 +269,15 @@ impl Searcher {
             }
         }
         Searcher {
-            stop: Arc::new(AtomicBool::new(false)),
-            tt: Table::new(hash_megabytes),
+            stop,
+            tt,
+            threads: 1,
+            thread_id: 0,
+            tie_seed: 0,
+            smp_abort: None,
+            smp_nodes: None,
+            flushed_nodes: 0,
+            helper_pool: Vec::new(),
             history: crate::pages::large_vec(2 * 64 * 64, 0),
             piece_history: crate::pages::large_vec(2 * 6 * 64, 0),
             pawn_history: crate::pages::large_vec(PAWN_HISTORY_SIZE * PIECE_TO, 0),
@@ -282,8 +319,35 @@ impl Searcher {
         }
     }
 
+    /// Number of Lazy SMP workers for the next search.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Sets the Lazy SMP workers (clamped to 1..=MAX_THREADS). Helpers share
+    /// this searcher's transposition table and stop flag.
+    pub fn set_threads(&mut self, threads: usize) {
+        let threads = threads.clamp(1, MAX_THREADS);
+        self.threads = threads;
+        self.helper_pool.truncate(threads - 1);
+        self.tt.set_shared(threads > 1);
+    }
+
+    fn ensure_helpers(&mut self, count: usize) {
+        self.helper_pool.truncate(count);
+        while self.helper_pool.len() < count {
+            let helper = Self::with_shared(Arc::clone(&self.tt), Arc::clone(&self.stop));
+            self.helper_pool.push(Box::new(helper));
+        }
+    }
+
     pub fn resize(&mut self, hash_megabytes: usize) {
-        self.tt = Table::new(hash_megabytes);
+        self.tt = Arc::new(Table::new(hash_megabytes));
+        self.tt.set_shared(self.threads > 1);
+        for helper in &mut self.helper_pool {
+            helper.tt = Arc::clone(&self.tt);
+            helper.stop = Arc::clone(&self.stop);
+        }
     }
 
     /// Load or clear the Syzygy tablebases.
@@ -302,6 +366,15 @@ impl Searcher {
     /// Forgets everything learned in earlier searches.
     pub fn clear(&mut self) {
         self.tt.clear();
+        self.clear_local();
+        for helper in &mut self.helper_pool {
+            helper.tt = Arc::clone(&self.tt);
+            helper.stop = Arc::clone(&self.stop);
+            helper.clear_local();
+        }
+    }
+
+    fn clear_local(&mut self) {
         self.history.fill(0);
         self.piece_history.fill(0);
         self.pawn_history.fill(0);
@@ -315,6 +388,7 @@ impl Searcher {
         self.root_best = Move::NONE;
         self.previous_score = None;
         self.previous_time_reduction = 1.0;
+        self.flushed_nodes = 0;
     }
 
     /// Finds the best move for the side to move. `on_info` is called after
@@ -329,11 +403,110 @@ impl Searcher {
         self.search_inner(pos, limits, None)
     }
 
-    fn search_inner(
+    fn search_inner(&mut self, pos: &mut Position, limits: &Limits, on_info: Option<&mut dyn FnMut(&Info)>) -> Outcome {
+        if self.threads <= 1 {
+            self.search_local(pos, limits, on_info, true)
+        } else {
+            self.search_smp(pos, limits, on_info)
+        }
+    }
+
+    /// Runs Lazy SMP workers on the same root, sharing the table and stop
+    /// flag. Helpers use their own histories, start at offset depths and
+    /// break score ties differently; the main worker reports info and result.
+    fn search_smp(&mut self, pos: &mut Position, limits: &Limits, on_info: Option<&mut dyn FnMut(&Info)>) -> Outcome {
+        let start = now_ms();
+        let helper_count = self.threads.saturating_sub(1);
+        self.ensure_helpers(helper_count);
+        self.tt.set_shared(true);
+        self.tt.new_search();
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_on_drop = SignalOnDrop(&abort);
+        let helper_nodes = Arc::new(AtomicU64::new(0));
+        let tt = Arc::clone(&self.tt);
+        let stop = Arc::clone(&self.stop);
+        // Helpers have no depth limit: they keep deepening until the main
+        // worker finishes or the time and stop limits fire, filling the table
+        // ahead of the main worker as in Lazy SMP.
+        let helper_limits = Limits { depth: None, nodes: None, move_time: limits.move_time, soft_time: None };
+        let root_pos = pos.clone();
+        let mut helpers = std::mem::take(&mut self.helper_pool);
+        self.smp_nodes = Some(Arc::clone(&helper_nodes));
+        let (mut outcome, returned) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(helpers.len());
+            for (index, mut helper) in helpers.drain(..).enumerate() {
+                let abort = Arc::clone(&abort);
+                let helper_nodes = Arc::clone(&helper_nodes);
+                let tt = Arc::clone(&tt);
+                let stop = Arc::clone(&stop);
+                let limits = helper_limits.clone();
+                let mut helper_pos = root_pos.clone();
+                let id = index + 1;
+                handles.push(scope.spawn(move || {
+                    helper.thread_id = id;
+                    helper.tie_seed = id as u64;
+                    helper.tt = tt;
+                    helper.stop = stop;
+                    helper.smp_abort = Some(abort);
+                    helper.smp_nodes = Some(helper_nodes);
+                    helper.flushed_nodes = 0;
+                    helper.previous_score = None;
+                    helper.previous_time_reduction = 1.0;
+                    helper.helper_pool.clear();
+                    helper.search_local(&mut helper_pos, &limits, None, false);
+                    helper.flush_smp_nodes();
+                    helper.smp_abort = None;
+                    helper.smp_nodes = None;
+                    helper.thread_id = 0;
+                    helper.tie_seed = 0;
+                    helper
+                }));
+            }
+            let outcome = self.search_local(pos, limits, on_info, false);
+            abort.store(true, Ordering::Relaxed);
+            drop(abort_on_drop);
+            let mut returned = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(helper) = handle.join() {
+                    returned.push(helper);
+                }
+            }
+            (outcome, returned)
+        });
+        self.smp_nodes = None;
+        self.helper_pool = returned;
+        outcome.info.nodes = self.nodes + helper_nodes.load(Ordering::Relaxed);
+        outcome.info.time = now_ms() - start;
+        outcome
+    }
+
+    fn flush_smp_nodes(&mut self) {
+        if self.thread_id == 0 {
+            return;
+        }
+        if let Some(shared) = &self.smp_nodes {
+            let delta = self.nodes.saturating_sub(self.flushed_nodes);
+            if delta > 0 {
+                shared.fetch_add(delta, Ordering::Relaxed);
+                self.flushed_nodes = self.nodes;
+            }
+        }
+    }
+
+    fn reported_nodes(&self) -> u64 {
+        if self.thread_id == 0 {
+            self.nodes + self.smp_nodes.as_ref().map_or(0, |nodes| nodes.load(Ordering::Relaxed))
+        } else {
+            self.nodes
+        }
+    }
+
+    fn search_local(
         &mut self,
         pos: &mut Position,
         limits: &Limits,
         mut on_info: Option<&mut dyn FnMut(&Info)>,
+        new_search: bool,
     ) -> Outcome {
         let start = now_ms();
         self.deadline = limits.move_time.map_or(f64::INFINITY, |t| start + t);
@@ -354,7 +527,9 @@ impl Searcher {
         self.evals.fill(NO_EVAL);
         self.history.iter_mut().for_each(|h| *h /= 2);
         self.piece_history.iter_mut().for_each(|h| *h /= 2);
-        self.tt.new_search();
+        if new_search {
+            self.tt.new_search();
+        }
         self.root_best = self.tt.probe(pos.hash).map_or(Move::NONE, |entry| entry.best);
         self.root_filter.clear();
 
@@ -391,7 +566,9 @@ impl Searcher {
         let hard_time = limits.move_time.unwrap_or(f64::INFINITY);
 
         let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 1).clamp(1, MAX_PLY as i32 - 1);
-        for depth in 1..=max_depth {
+        // Helpers start at offset depths, clamped to the requested limit.
+        let first_depth = if self.thread_id == 0 { 1 } else { (1 + (self.thread_id % 3) as i32).min(max_depth) };
+        for depth in first_depth..=max_depth {
             self.iteration_depth = depth;
             let nodes_before = self.nodes;
             if depth > 1 {
@@ -423,7 +600,7 @@ impl Searcher {
             }
             last_completed_score = Some(score);
             info.depth = depth;
-            info.nodes = self.nodes;
+            info.nodes = self.reported_nodes();
             info.time = now_ms() - start;
             if let Some(on_info) = on_info.as_deref_mut() {
                 info.pv = self.pv[0][..self.pv_len[0]].to_vec();
@@ -483,7 +660,7 @@ impl Searcher {
         if let Some(tb_score) = tb_score {
             info.score = tb_score;
         }
-        info.nodes = self.nodes;
+        info.nodes = self.reported_nodes();
         info.time = now_ms() - start;
         Outcome { best: Some(best), info }
     }
@@ -557,7 +734,17 @@ impl Searcher {
         // The hard time limit applies from the first iteration; node and
         // stop limits wait until there is a completed move to return.
         let time_up = now_ms() >= self.deadline;
-        if time_up || (self.can_abort && (self.nodes >= self.node_limit || self.stop.load(Ordering::Relaxed))) {
+        if self.thread_id == 0 {
+            if time_up || (self.can_abort && (self.nodes >= self.node_limit || self.stop.load(Ordering::Relaxed))) {
+                self.aborted = true;
+            }
+            return;
+        }
+        // Helpers have no result to report, so they stop at once on any signal.
+        self.flush_smp_nodes();
+        let stopped = self.stop.load(Ordering::Relaxed)
+            || self.smp_abort.as_ref().is_some_and(|abort| abort.load(Ordering::Relaxed));
+        if time_up || stopped || self.nodes >= self.node_limit {
             self.aborted = true;
         }
     }
@@ -904,9 +1091,10 @@ impl Searcher {
         let mut captures = [Move::NONE; 64];
         let mut capture_count = 0;
         let mut singular_quiet_lmr = false;
+        let seed = self.tie_seed;
 
         for i in 0..list_len {
-            let m = pick_next(self.moves[slot].as_mut_slice(), &mut self.scores[slot], i);
+            let m = pick_next_maybe(self.moves[slot].as_mut_slice(), &mut self.scores[slot], i, seed, ply);
             if m == excluded {
                 continue;
             }
@@ -1199,8 +1387,9 @@ impl Searcher {
         // A probe should be able to gain the margin over the static
         // evaluation by material alone.
         let see_margin = threshold - static_eval;
+        let seed = self.tie_seed;
         for i in 0..list.len() {
-            let m = pick_next(list.as_mut_slice(), &mut scores, i);
+            let m = pick_next_maybe(list.as_mut_slice(), &mut scores, i, seed, ply);
             // SEE does not model promotions; probe them like captures.
             if m.promotion().is_none() && !pos.see_at_least(m, see_margin) {
                 continue;
@@ -1367,8 +1556,9 @@ impl Searcher {
         let mut best_move = Move::NONE;
         let mut tried = 0;
         let prune_quiet = delta_enabled && best > -MATE_BOUND && alpha.abs() < MATE_BOUND;
+        let seed = self.tie_seed;
         for i in 0..list_len {
-            let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
+            let m = pick_next_maybe(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i, seed, ply);
             if !in_check {
                 tried += 1;
                 // A capture that cannot raise alpha even with its victim and
@@ -1926,6 +2116,53 @@ fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
         }
     }
     unsafe { *moves.as_ptr().add(i) }
+}
+
+/// A deterministic tie-break key for helper move ordering, varied by thread.
+#[inline]
+fn tie_key(m: Move, seed: u64, ply: usize) -> u64 {
+    let x = (m.0 as u64)
+        .wrapping_add(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add((ply as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
+}
+
+/// Selection sort step that breaks equal scores with a thread seed.
+#[inline]
+fn pick_next_seeded(moves: &mut [Move], scores: &mut [i32; 256], i: usize, seed: u64, ply: usize) -> Move {
+    let len = moves.len();
+    let mut best = i;
+    let mut best_score = scores[i];
+    let mut best_tie = tie_key(moves[i], seed, ply);
+    for (offset, &score) in scores[i + 1..len].iter().enumerate() {
+        let j = i + 1 + offset;
+        if score > best_score {
+            best = j;
+            best_score = score;
+            best_tie = tie_key(moves[j], seed, ply);
+        } else if score == best_score {
+            let tie = tie_key(moves[j], seed, ply);
+            if tie > best_tie {
+                best = j;
+                best_tie = tie;
+            }
+        }
+    }
+    if best != i {
+        moves.swap(i, best);
+        scores.swap(i, best);
+    }
+    moves[i]
+}
+
+#[inline]
+fn pick_next_maybe(moves: &mut [Move], scores: &mut [i32; 256], i: usize, seed: u64, ply: usize) -> Move {
+    if seed == 0 {
+        pick_next(moves, scores, i)
+    } else {
+        pick_next_seeded(moves, scores, i, seed, ply)
+    }
 }
 
 #[cfg(test)]
