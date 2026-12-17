@@ -94,17 +94,6 @@ const BLACK_AHEAD: [u64; 8] = {
     ranks
 };
 
-const BESIDE_SQUARES: [u64; 64] = {
-    let mut table = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        let b = 1u64 << sq;
-        table[sq] = ((b & !FILE_A) >> 1) | ((b & !FILE_H) << 1);
-        sq += 1;
-    }
-    table
-};
-
 const KING_DISTANCE: [u8; 64 * 64] = {
     let mut table = [0u8; 64 * 64];
     let mut a = 0usize;
@@ -134,6 +123,27 @@ fn pawn_attack_set(colour: usize, pawns: u64) -> u64 {
     }
 }
 
+const CONNECTED_RANKS: [[u64; 6]; 2] = [
+    [RANK_1 | RANK_1 << 8, RANK_1 << 16, RANK_1 << 24, RANK_1 << 32, RANK_1 << 40, RANK_1 << 48 | RANK_1 << 56],
+    [RANK_1 << 48 | RANK_1 << 56, RANK_1 << 40, RANK_1 << 32, RANK_1 << 24, RANK_1 << 16, RANK_1 | RANK_1 << 8],
+];
+
+#[inline(always)]
+fn fold_down(mut x: u64) -> u64 {
+    x |= x >> 32;
+    x |= x >> 16;
+    x |= x >> 8;
+    x
+}
+
+#[inline(always)]
+fn fold_up(mut x: u64) -> u64 {
+    x |= x << 32;
+    x |= x << 16;
+    x |= x << 8;
+    x
+}
+
 /// Everything beyond material and piece-square tables, for one colour:
 /// calls `add(feature, count)` for each term that applies.
 #[inline(always)]
@@ -158,45 +168,80 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     add(OUTPOST, (pos.pieces[KNIGHT] & ours & outposts).count_ones() as i32);
     let heavy = (pos.pieces[ROOK] | pos.pieces[QUEEN]) & pos.colours[them];
 
-    for sq in bits(our_pawns) {
-        let file = FILES[sq & 7];
-        let beside = (file & !FILE_A) >> 1 | (file & !FILE_H) << 1;
-        let rank = sq >> 3;
-        let ahead = if us == WHITE { WHITE_AHEAD[rank] } else { BLACK_AHEAD[rank] };
-        let defended = pawn_attacks(them, sq) & our_pawns;
-        if our_pawns & file & ahead != 0 {
-            add(DOUBLED_PAWN, 1);
-        } else if their_pawns & (file | beside) & ahead == 0 {
-            let progress = if us == WHITE { rank } else { 7 - rank };
-            add(PASSED_PAWN + progress.min(6), 1);
-            let stop = if us == WHITE { sq + 8 } else { sq - 8 };
-            add(PASSED_KING, king_distance(enemy_king, stop) - king_distance(our_king, stop));
-            if defended != 0 {
-                add(PASSED_PROTECTED, 1);
-            }
-        }
-        if our_pawns & beside == 0 {
-            add(ISOLATED_PAWN, 1);
-        }
-        // A pawn is connected when another pawn defends it or stands beside
-        // it on the same rank.
-        if defended != 0 || our_pawns & BESIDE_SQUARES[sq] != 0 {
-            let progress = if us == WHITE { rank.saturating_sub(1) } else { 6usize.saturating_sub(rank) };
-            add(CONNECTED_PAWN + progress.min(5), 1);
+    // Pawn structure from bitboards rather than a per-pawn loop.
+    let files = (fold_down(our_pawns) & RANK_1) as usize;
+    let doubled = our_pawns.count_ones() as i32 - files.count_ones() as i32;
+    if doubled != 0 {
+        add(DOUBLED_PAWN, doubled);
+    }
+    let neighbors = (files >> 1) | (files << 1 & 0xFF);
+    let mut isolated_files = files & !neighbors;
+    let mut isolated = 0;
+    while isolated_files != 0 {
+        let file = isolated_files.trailing_zeros() as usize;
+        isolated_files &= isolated_files - 1;
+        isolated += (our_pawns & FILES[file]).count_ones() as i32;
+    }
+    if isolated != 0 {
+        add(ISOLATED_PAWN, isolated);
+    }
+    let defended = our_pawns & our_pawn_attacks;
+    let beside_same_rank = (our_pawns & !FILE_H) << 1 | (our_pawns & !FILE_A) >> 1;
+    let connected = defended | our_pawns & beside_same_rank;
+    for (progress, &mask) in CONNECTED_RANKS[us].iter().enumerate() {
+        let count = (connected & mask).count_ones() as i32;
+        if count != 0 {
+            add(CONNECTED_PAWN + progress, count);
         }
     }
-    if (pos.pieces[BISHOP] & ours).count_ones() >= 2 {
+    let own_ahead = if us == WHITE { fold_down(our_pawns >> 8) } else { fold_up(our_pawns << 8) };
+    let spread_enemy = their_pawns | (their_pawns & !FILE_H) << 1 | (their_pawns & !FILE_A) >> 1;
+    let enemy_ahead = if us == WHITE { fold_down(spread_enemy >> 8) } else { fold_up(spread_enemy << 8) };
+    let passed_pawns = our_pawns & !own_ahead & !enemy_ahead;
+    let mut passed = passed_pawns;
+    while passed != 0 {
+        let sq = lsb(passed);
+        passed &= passed - 1;
+        let rank = sq >> 3;
+        let progress = if us == WHITE { rank } else { 7 - rank };
+        add(PASSED_PAWN + progress.min(6), 1);
+        let stop = if us == WHITE { sq + 8 } else { sq - 8 };
+        add(PASSED_KING, king_distance(enemy_king, stop) - king_distance(our_king, stop));
+    }
+    let protected = (passed_pawns & defended).count_ones() as i32;
+    if protected != 0 {
+        add(PASSED_PROTECTED, protected);
+    }
+
+    let bishops = pos.pieces[BISHOP] & ours;
+    if bishops & bishops.wrapping_sub(1) != 0 {
         add(BISHOP_PAIR, 1);
     }
     let seventh = if us == WHITE { 6 } else { 1 };
+    let mut open_files = 0;
+    let mut half_open_files = 0;
+    let mut seventh_rooks = 0;
     for sq in bits(pos.pieces[ROOK] & ours) {
         let file = FILES[sq & 7];
         if our_pawns & file == 0 {
-            add(if their_pawns & file == 0 { ROOK_OPEN_FILE } else { ROOK_HALF_OPEN_FILE }, 1);
+            if their_pawns & file == 0 {
+                open_files += 1;
+            } else {
+                half_open_files += 1;
+            }
         }
         if sq >> 3 == seventh {
-            add(ROOK_SEVENTH, 1);
+            seventh_rooks += 1;
         }
+    }
+    if open_files != 0 {
+        add(ROOK_OPEN_FILE, open_files);
+    }
+    if half_open_files != 0 {
+        add(ROOK_HALF_OPEN_FILE, half_open_files);
+    }
+    if seventh_rooks != 0 {
+        add(ROOK_SEVENTH, seventh_rooks);
     }
 
     // King safety: the pawns in front of our king and the files open
@@ -209,35 +254,48 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     add(KING_SHIELD, (our_pawns & (ring | front) & ahead).count_ones() as i32);
     let first_file = (king & 7).saturating_sub(1);
     let last_file = ((king & 7) + 1).min(7);
+    let mut king_open_files = 0;
     for &file in &FILES[first_file..=last_file] {
         if our_pawns & file == 0 {
-            add(KING_OPEN_FILE, 1);
+            king_open_files += 1;
         }
+    }
+    if king_open_files != 0 {
+        add(KING_OPEN_FILE, king_open_files);
     }
     let their_ring = king_attacks(enemy_king) | bit(enemy_king);
 
     // Mobility: squares each piece can go to that are not held by our own
     // pawns or king and not covered by an enemy pawn.
     let area = !(our_pawns | pos.pieces[KING] & ours | their_pawn_attacks);
+    let mut minor_threats = 0;
     macro_rules! mobility {
-        ($piece:expr, $attacks:expr, $minor:expr) => {
+        ($piece:expr, $attacks:expr, $minor:expr) => {{
+            let mut mobility = 0;
+            let mut near_king = 0;
             for sq in bits(pos.pieces[$piece] & ours) {
                 let attacks: u64 = $attacks(sq);
-                add(MOBILITY + $piece - 1, (attacks & area).count_ones() as i32 - TYPICAL_MOBILITY[$piece]);
-                if $minor && attacks & heavy != 0 {
-                    add(MINOR_THREAT, (attacks & heavy).count_ones() as i32);
+                mobility += (attacks & area).count_ones() as i32 - TYPICAL_MOBILITY[$piece];
+                if $minor {
+                    minor_threats += (attacks & heavy).count_ones() as i32;
                 }
-                let near = (attacks & their_ring).count_ones() as i32;
-                if near != 0 {
-                    add(KING_ATTACK + $piece - 1, near);
-                }
+                near_king += (attacks & their_ring).count_ones() as i32;
             }
-        };
+            if mobility != 0 {
+                add(MOBILITY + $piece - 1, mobility);
+            }
+            if near_king != 0 {
+                add(KING_ATTACK + $piece - 1, near_king);
+            }
+        }};
     }
     mobility!(KNIGHT, knight_attacks, true);
     mobility!(BISHOP, |sq| bishop_attacks(sq, occupied), true);
     mobility!(ROOK, |sq| rook_attacks(sq, occupied), false);
     mobility!(QUEEN, |sq| bishop_attacks(sq, occupied) | rook_attacks(sq, occupied), false);
+    if minor_threats != 0 {
+        add(MINOR_THREAT, minor_threats);
+    }
 }
 
 /// The square colour: 0 for a1, h8 and the other even-parity squares.
@@ -395,12 +453,19 @@ fn mop_up(pos: &Position, winner: usize) -> i32 {
 #[inline(always)]
 fn hand_eval_impl(pos: &Position) -> i32 {
     let (mut mg, mut eg) = (pos.mg, pos.eg);
-    let mut counts = [0i32; FEATURES];
-    terms(pos, WHITE, &mut |feature, count| counts[feature] += count);
-    terms(pos, BLACK, &mut |feature, count| counts[feature] -= count);
-    for (feature, &count) in counts.iter().enumerate() {
-        mg += WEIGHTS[feature].0 * count;
-        eg += WEIGHTS[feature].1 * count;
+    {
+        let mut add = |feature: usize, count: i32| {
+            mg += WEIGHTS[feature].0 * count;
+            eg += WEIGHTS[feature].1 * count;
+        };
+        terms(pos, WHITE, &mut add);
+    }
+    {
+        let mut add = |feature: usize, count: i32| {
+            mg -= WEIGHTS[feature].0 * count;
+            eg -= WEIGHTS[feature].1 * count;
+        };
+        terms(pos, BLACK, &mut add);
     }
     let phase = pos.phase.clamp(0, MAX_PHASE);
     let mut score = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
