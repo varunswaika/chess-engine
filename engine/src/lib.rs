@@ -13,6 +13,7 @@ pub mod game;
 pub mod movegen;
 pub mod nnue;
 pub mod notation;
+mod pages;
 pub mod position;
 pub mod search;
 #[cfg(feature = "syzygy")]

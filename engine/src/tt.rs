@@ -91,7 +91,7 @@ impl Table {
         let wanted = megabytes.max(1) * 1024 * 1024 / std::mem::size_of::<Bucket>();
         // The largest power of two that fits, so a mask picks the bucket.
         let buckets = 1usize << wanted.ilog2();
-        Table { buckets: vec![Bucket::default(); buckets], generation: 0 }
+        Table { buckets: crate::pages::large_vec(buckets, Bucket::default()), generation: 0 }
     }
 
     pub fn clear(&mut self) {
