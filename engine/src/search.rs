@@ -91,6 +91,8 @@ pub struct Searcher {
     history: Vec<i32>,
     /// Quiet history by side, moved piece and target square (piece-to).
     piece_history: Vec<i32>,
+    /// Quiet history by pawn structure, moved piece and target square.
+    pawn_history: Vec<i32>,
     /// Capture history by side, moved piece, target square and captured piece.
     capture_history: Vec<i32>,
     /// How far the search's results have recently been from the static
@@ -141,6 +143,9 @@ pub struct Searcher {
 const NO_COUNTER: usize = usize::MAX;
 /// (colour, piece, target square) combinations, the encoding of `played`.
 const PIECE_TO: usize = 12 * 64;
+/// Pawn-structure history buckets: 4096 times (colour, piece, target).
+const PAWN_HISTORY_BITS: u32 = 12;
+const PAWN_HISTORY_SIZE: usize = 1 << PAWN_HISTORY_BITS;
 
 /// Stockfish 16's singular-extension depth guard: 4, or 3 once the last
 /// completed iteration passed depth 22, and 6 on a PV node whose table
@@ -204,6 +209,7 @@ impl Searcher {
             tt: Table::new(hash_megabytes),
             history: vec![0; 2 * 64 * 64],
             piece_history: vec![0; 2 * 6 * 64],
+            pawn_history: vec![0; PAWN_HISTORY_SIZE * PIECE_TO],
             capture_history: vec![0; 2 * 6 * 64 * 6],
             correction: vec![0; 2 * CORRECTION_SIZE],
             killers: [[Move::NONE; 2]; MAX_PLY],
@@ -256,6 +262,7 @@ impl Searcher {
         self.tt.clear();
         self.history.fill(0);
         self.piece_history.fill(0);
+        self.pawn_history.fill(0);
         self.capture_history.fill(0);
         self.correction.fill(0);
         self.counters = [[Move::NONE; 64]; 12];
@@ -485,14 +492,25 @@ impl Searcher {
         }
     }
 
+    /// A hash of where both sides' pawns stand.
+    #[inline]
+    fn pawn_key(pos: &Position) -> u64 {
+        let white = pos.pieces[PAWN] & pos.colours[WHITE];
+        let black = pos.pieces[PAWN] & pos.colours[BLACK];
+        white.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ black.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+    }
+
     /// The correction history slot of a position: its side to move and a
     /// hash of where each side's pawns stand.
     #[inline]
-    fn correction_index(&self, pos: &Position) -> usize {
-        let white = pos.pieces[PAWN] & pos.colours[WHITE];
-        let black = pos.pieces[PAWN] & pos.colours[BLACK];
-        let key = white.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ black.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        pos.side * CORRECTION_SIZE + (key >> (64 - CORRECTION_SIZE.ilog2())) as usize
+    fn correction_index(&self, pos: &Position, pawn_key: u64) -> usize {
+        pos.side * CORRECTION_SIZE + (pawn_key >> (64 - CORRECTION_SIZE.ilog2())) as usize
+    }
+
+    #[inline]
+    fn pawn_history_index(pawn_key: u64, pos: &Position, m: Move) -> usize {
+        let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
+        (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + piece_to
     }
 
     /// The static evaluation moved by what the correction history has learnt.
@@ -623,7 +641,8 @@ impl Searcher {
             Some(entry) => entry.eval as i32,
             None => evaluate(pos),
         };
-        let correction_index = self.correction_index(pos);
+        let pawn_key = Self::pawn_key(pos);
+        let correction_index = self.correction_index(pos, pawn_key);
         let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_index) };
         // Is the position getting better for the side to move? If not,
         // late moves deserve less attention.
@@ -730,6 +749,8 @@ impl Searcher {
                 counter,
                 &self.history,
                 &self.piece_history,
+                &self.pawn_history,
+                pawn_key,
                 &self.capture_history,
                 &self.continuation,
                 &self.played,
@@ -838,6 +859,8 @@ impl Searcher {
                     ply,
                     &self.history,
                     &self.piece_history,
+                    &self.pawn_history,
+                    pawn_key,
                     &self.continuation,
                     &self.played,
                 )
@@ -979,7 +1002,7 @@ impl Searcher {
         let mut reduction = self.reductions[depth.min(63) as usize * 64 + count.min(63) as usize];
         reduction -= pv_node as i32;
         reduction += !improving as i32;
-        // quiet_score weighs six history terms, each bounded by HISTORY_MAX.
+        // quiet_score weighs several history terms, each bounded by HISTORY_MAX.
         reduction -= (quiet_history / (HISTORY_MAX * 3)).clamp(-2, 2);
         reduction -= killer as i32;
         reduction -= singular_quiet as i32;
@@ -1024,6 +1047,7 @@ impl Searcher {
         }
         let mut scores = [0i32; 256];
         let tt_move = entry.map_or(Move::NONE, |e| e.best);
+        let pawn_key = Self::pawn_key(pos);
         let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
         score_moves(
             pos,
@@ -1035,6 +1059,8 @@ impl Searcher {
             counter,
             &self.history,
             &self.piece_history,
+            &self.pawn_history,
+            pawn_key,
             &self.capture_history,
             &self.continuation,
             &self.played,
@@ -1099,6 +1125,7 @@ impl Searcher {
 
         let in_check = pos.in_check();
         let pv_node = beta - alpha > 1;
+        let pawn_key = Self::pawn_key(pos);
         let entry = self.tt.probe(pos.hash);
         let tt_move = entry.map_or(Move::NONE, |e| e.best);
         if let Some(entry) = entry {
@@ -1125,7 +1152,7 @@ impl Searcher {
         let mut best = -MATE + ply as i32;
         let mut stand_pat = 0;
         if !in_check {
-            stand_pat = self.corrected(raw_eval, self.correction_index(pos));
+            stand_pat = self.corrected(raw_eval, self.correction_index(pos, pawn_key));
             best = stand_pat;
             if let Some(entry) = entry {
                 let score = score_from_tt(entry.score as i32, ply);
@@ -1171,6 +1198,8 @@ impl Searcher {
                 counter,
                 &self.history,
                 &self.piece_history,
+                &self.pawn_history,
+                pawn_key,
                 &self.capture_history,
                 &self.continuation,
                 &self.played,
@@ -1262,11 +1291,13 @@ impl Searcher {
             self.counters[index / 64][index % 64] = m;
         }
         let bonus = Self::history_bonus(depth);
+        let pawn_key = Self::pawn_key(pos);
         let update = |this: &mut Self, m: Move, bonus: i32| {
             let piece = pos.board[m.from()] as usize;
             let slots = this.continuation_slots(pos, m, ply);
             gravity(&mut this.history[Self::history_index(side, m)], bonus);
             gravity(&mut this.piece_history[Self::piece_history_index(side, piece, m.to())], bonus);
+            gravity(&mut this.pawn_history[Self::pawn_history_index(pawn_key, pos, m)], bonus);
             for (table, slot) in this.continuation.iter_mut().zip(slots) {
                 if let Some(slot) = slot {
                     gravity(&mut table[slot], bonus);
@@ -1325,15 +1356,18 @@ fn counter_move(index: usize, counters: &[[Move; 64]; 12]) -> Move {
     }
 }
 
-/// History, piece-to and continuation history together: the order of quiet
-/// moves.
+/// History, piece-to, pawn-structure and continuation history together: the
+/// order of quiet moves.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn quiet_score(
     pos: &Position,
     m: Move,
     ply: usize,
     history: &[i32],
     piece_history: &[i32],
+    pawn_history: &[i32],
+    pawn_key: u64,
     continuation: &[Vec<i32>; 2],
     played: &[usize; MAX_PLY],
 ) -> i32 {
@@ -1345,7 +1379,8 @@ fn quiet_score(
     let two = if one.is_some() { previous(2) } else { None };
     let slots = [one, two].map(|i| i.map(|i| i * PIECE_TO + piece_to));
     let mut score = 2 * history[Searcher::history_index(side, m)]
-        + piece_history[Searcher::piece_history_index(side, piece, m.to())];
+        + piece_history[Searcher::piece_history_index(side, piece, m.to())]
+        + 2 * pawn_history[Searcher::pawn_history_index(pawn_key, pos, m)];
     if let Some(slot) = slots[0] {
         score += 2 * continuation[0][slot];
     }
@@ -1371,6 +1406,8 @@ fn score_moves(
     counter: Move,
     history: &[i32],
     piece_history: &[i32],
+    pawn_history: &[i32],
+    pawn_key: u64,
     capture_history: &[i32],
     continuation: &[Vec<i32>; 2],
     played: &[usize; MAX_PLY],
@@ -1400,7 +1437,7 @@ fn score_moves(
         } else if m == counter {
             KILLER_SCORE - 1
         } else {
-            quiet_score(pos, m, ply, history, piece_history, continuation, played)
+            quiet_score(pos, m, ply, history, piece_history, pawn_history, pawn_key, continuation, played)
         };
     }
 }
@@ -1502,15 +1539,50 @@ mod tests {
         let pos = Position::start();
         let m = Move::new(12, 28, Move::DOUBLE_PUSH);
         let mut searcher = Searcher::new(1);
-        let score = |s: &Searcher| quiet_score(&pos, m, 0, &s.history, &s.piece_history, &s.continuation, &s.played);
+        let pawn_key = Searcher::pawn_key(&pos);
+        let score = |s: &Searcher| {
+            quiet_score(
+                &pos,
+                m,
+                0,
+                &s.history,
+                &s.piece_history,
+                &s.pawn_history,
+                pawn_key,
+                &s.continuation,
+                &s.played,
+            )
+        };
         let base = score(&searcher);
         let butterfly = Searcher::history_index(pos.side, m);
         let piece = Searcher::piece_history_index(pos.side, PAWN, m.to());
+        let pawn = Searcher::pawn_history_index(pawn_key, &pos, m);
         searcher.history[butterfly] = 100;
         searcher.piece_history[piece] = 50;
-        assert_eq!(score(&searcher), base + 2 * 100 + 50);
+        searcher.pawn_history[pawn] = 25;
+        assert_eq!(score(&searcher), base + 2 * 100 + 50 + 2 * 25);
         assert_ne!(butterfly, Searcher::history_index(pos.side ^ 1, m));
         assert_ne!(piece, Searcher::piece_history_index(pos.side, KNIGHT, m.to()));
+    }
+
+    #[test]
+    fn pawn_history_is_keyed_by_pawn_structure_and_updated_by_quiet_rewards() {
+        let pos = Position::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1").unwrap();
+        let other = Position::from_fen("4k3/8/8/8/8/8/3P4/4K3 w - - 0 1").unwrap();
+        let key = Searcher::pawn_key(&pos);
+        assert_ne!(key, Searcher::pawn_key(&other));
+        let good = find_move(&pos, "e2e3").unwrap();
+        let bad = find_move(&pos, "e2e4").unwrap();
+        let mut searcher = Searcher::new(1);
+        let good_index = Searcher::pawn_history_index(key, &pos, good);
+        let bad_index = Searcher::pawn_history_index(key, &pos, bad);
+        assert_ne!(good_index, bad_index);
+        assert_ne!(good_index, Searcher::pawn_history_index(Searcher::pawn_key(&other), &other, good));
+        searcher.reward_quiet(&pos, good, 6, 0, &[bad]);
+        assert!(searcher.pawn_history[good_index] > 0);
+        assert!(searcher.pawn_history[bad_index] < 0);
+        searcher.clear();
+        assert!(searcher.pawn_history.iter().all(|&h| h == 0));
     }
 
     #[test]
@@ -1567,6 +1639,8 @@ mod tests {
             Move::NONE,
             &searcher.history,
             &searcher.piece_history,
+            &searcher.pawn_history,
+            Searcher::pawn_key(&pos),
             &searcher.capture_history,
             &searcher.continuation,
             &searcher.played,
@@ -1592,6 +1666,7 @@ mod tests {
         searcher.played[0] = previous;
         searcher.counters[previous / 64][previous % 64] = counter;
         let mut scores = [0i32; 256];
+        let pawn_key = Searcher::pawn_key(&pos);
         score_moves(
             &pos,
             &list,
@@ -1602,6 +1677,8 @@ mod tests {
             counter,
             &searcher.history,
             &searcher.piece_history,
+            &searcher.pawn_history,
+            pawn_key,
             &searcher.capture_history,
             &searcher.continuation,
             &searcher.played,
@@ -1618,6 +1695,8 @@ mod tests {
             counter,
             &searcher.history,
             &searcher.piece_history,
+            &searcher.pawn_history,
+            pawn_key,
             &searcher.capture_history,
             &searcher.continuation,
             &searcher.played,
