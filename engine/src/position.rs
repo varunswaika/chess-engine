@@ -650,7 +650,19 @@ impl Position {
                 break;
             }
             wins = !wins;
-            let piece = (PAWN..=KING).find(|&p| ours & self.pieces[p] != 0).expect("an attacker");
+            let piece = if ours & self.pieces[PAWN] != 0 {
+                PAWN
+            } else if ours & self.pieces[KNIGHT] != 0 {
+                KNIGHT
+            } else if ours & self.pieces[BISHOP] != 0 {
+                BISHOP
+            } else if ours & self.pieces[ROOK] != 0 {
+                ROOK
+            } else if ours & self.pieces[QUEEN] != 0 {
+                QUEEN
+            } else {
+                KING
+            };
             if piece == KING {
                 // The king may only capture if nothing can take it back.
                 return if attackers & self.colours[side ^ 1] != 0 { !wins } else { wins };
