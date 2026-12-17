@@ -4,6 +4,7 @@
 //!         [--rate 0.001] [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]
 //!         [--valid 0.05] [--checkpoint FILE] [--schedule cosine] [--seed N]
 //!         [--mode replace|residual|blend] [--alpha F] [--stride N] [--max-positions N]
+//!         [--target selfplay|distill] [--baseline FILE ...] [--valid-data FILE ...]
 //!
 //! Files ending in `.bin` are read as 32-byte bulletformat records, which
 //! `datagen --binary` writes; other files are read as `FEN;score;result`
@@ -13,6 +14,16 @@
 //! the loss is the squared error between that and the predicted chance.
 //! `--stride N` keeps every Nth line or record and `--max-positions N` stops
 //! after N positions, for a bounded prototype run.
+//!
+//! `--target distill` (or `--sf-labels`) reads labels from `sflabel`: the
+//! score field is Stockfish's side-to-move static evaluation in centipawns,
+//! and the default `--lambda` is 0, so the target is the pure
+//! `sigmoid(sf_cp / scale)`. `--lambda F` blends it with the preserved game
+//! result. `--baseline FILE` may be repeated to score existing `CNN1`/`CRES`
+//! networks on the same held-out target and print their loss, predicted
+//! score standard deviation and correlation with the raw score.
+//! `--valid-data FILE [FILE ...]` adds fixed held-out files that are never
+//! trained on and are always used for held-out loss and baselines.
 //!
 //! With `--mode replace` (the default) the network predicts the full score
 //! as in `CNN1`. With `--mode residual` the hand-written evaluation is the
@@ -43,6 +54,7 @@
 //! - Stockfish WDL model: https://github.com/official-stockfish/WDL_model
 //! - bullet docs: https://github.com/jw1912/bullet/tree/main/docs
 //! - bullet save/quantise docs: https://github.com/jw1912/bullet/blob/main/docs/4-saved-networks.md
+//! - Hinton et al. (2015), knowledge distillation: https://arxiv.org/abs/1503.02531
 //! - Adam: https://arxiv.org/abs/1412.6980
 //! - He et al. (2016), residual learning: https://arxiv.org/abs/1512.03385
 //! - Krogh and Vedelsby (1995), ensemble ambiguity decomposition:
@@ -60,7 +72,7 @@ use std::time::Instant;
 
 use chess::bitboard::{bit, BLACK, WHITE};
 use chess::eval::hand_eval;
-use chess::nnue::{Mode, INPUTS, QA, QB};
+use chess::nnue::{Mode, Network, HIDDEN, INPUTS, QA, QB};
 use chess::position::Position;
 
 const MAX_PIECES: usize = 32;
@@ -79,9 +91,24 @@ struct Sample {
     pieces: [u8; 16],
     target: f32,
     side: u8,
+    /// Side-to-move score field from the input, for correlation diagnostics.
+    raw_score: i16,
 }
 
 const _: () = assert!(std::mem::size_of::<Sample>() == 32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    SelfPlay,
+    Distill,
+}
+
+fn default_lambda(target: Target) -> f32 {
+    match target {
+        Target::SelfPlay => 0.5,
+        Target::Distill => 0.0,
+    }
+}
 
 /// Feature index of `code * 64 + sq` as seen by Black (flipped colours and
 /// ranks). White's view is the raw index itself.
@@ -260,8 +287,9 @@ fn parse_line(line: &[u8], lambda: f32, scale: f32) -> Option<Sample> {
 
     // The file is from White's side; the network sees the side to move's.
     let (score, result) = if side == WHITE { (score, result) } else { (-score, 1.0 - result) };
+    let raw_score = score.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
     let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale);
-    Some(Sample { occupied, pieces, target, side: side as u8 })
+    Some(Sample { occupied, pieces, target, side: side as u8, raw_score })
 }
 
 /// One 32-byte bulletformat record, from the side to move's point of view:
@@ -282,10 +310,11 @@ fn bullet_sample(record: &[u8; 32], lambda: f32, scale: f32) -> Option<Sample> {
         let colour = ((nibble >> 3) & 1) as usize;
         pieces[i / 2] |= ((colour * 6 + piece) as u8) << (4 * (i % 2));
     }
-    let score = i16::from_le_bytes([record[24], record[25]]) as f32;
+    let raw_score = i16::from_le_bytes([record[24], record[25]]);
+    let score = raw_score as f32;
     let result = record[26] as f32 / 2.0;
     let target = lambda * result + (1.0 - lambda) * sigmoid(score / scale);
-    Some(Sample { occupied, pieces, target, side: WHITE as u8 })
+    Some(Sample { occupied, pieces, target, side: WHITE as u8, raw_score })
 }
 
 /// The board of a packed sample as a FEN, with just the fields the hand
@@ -355,6 +384,110 @@ fn is_binary(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".bin")
 }
 
+struct Metrics {
+    loss: f64,
+    sd_cp: f32,
+    corr: f64,
+}
+
+fn finish_metrics(loss_sum: f64, preds: &[f32], samples: &[Sample], indices: &[u32]) -> Metrics {
+    let n = indices.len() as f64;
+    if n == 0.0 {
+        return Metrics { loss: f64::NAN, sd_cp: f32::NAN, corr: f64::NAN };
+    }
+    let mean = preds.iter().map(|&x| x as f64).sum::<f64>() / n;
+    let variance = preds.iter().map(|&x| (x as f64 - mean).powi(2)).sum::<f64>() / n;
+    let mean_y = indices.iter().map(|&idx| samples[idx as usize].raw_score as f64).sum::<f64>() / n;
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for (&x, &idx) in preds.iter().zip(indices) {
+        let dx = x as f64 - mean;
+        let dy = samples[idx as usize].raw_score as f64 - mean_y;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    let corr = if sxx > 0.0 && syy > 0.0 { sxy / (sxx * syy).sqrt() } else { 0.0 };
+    Metrics { loss: loss_sum / n, sd_cp: variance.max(0.0).sqrt() as f32, corr }
+}
+
+/// The engine's centipawn score for a baseline network on one sample: the
+/// side-to-move feature half is built first, then the network's own header
+/// mode/alpha combines it with the hand-written score, as `nnue.rs` does.
+fn network_cp(net: &Network, sample: &Sample, hand: i32) -> i32 {
+    let hidden = net.hidden();
+    let mut acc = [0i16; 2 * HIDDEN];
+    for p in 0..2 {
+        acc[p * hidden..(p + 1) * hidden].copy_from_slice(&net.feature_bias[..hidden]);
+    }
+    let mut features = [[0u16; MAX_PIECES]; 2];
+    let n = active_features(sample, &mut features);
+    for p in 0..2 {
+        let half = &mut acc[p * hidden..(p + 1) * hidden];
+        for &f in &features[p][..n] {
+            let row = &net.feature_weights[f as usize * hidden..(f as usize + 1) * hidden];
+            for (a, w) in half.iter_mut().zip(row) {
+                *a = a.wrapping_add(*w);
+            }
+        }
+    }
+    let net_cp = net.evaluate(&acc[..2 * hidden], WHITE);
+    net.combine(net_cp, hand)
+}
+
+fn baseline_metrics(net: &Network, hands: &[i32], samples: &[Sample], indices: &[u32], scale: f32) -> Metrics {
+    let mut loss = 0f64;
+    let mut preds = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let i = idx as usize;
+        let cp = network_cp(net, &samples[i], hands[i]);
+        let diff = (sigmoid(cp as f32 / scale) - samples[i].target) as f64;
+        loss += diff * diff;
+        preds.push(cp as f32);
+    }
+    finish_metrics(loss, &preds, samples, indices)
+}
+
+fn candidate_metrics(
+    w: &[f32],
+    hidden: usize,
+    samples: &[Sample],
+    indices: &[u32],
+    hand_logits: &[f32],
+    net_scale: f32,
+    scale: f32,
+) -> Metrics {
+    let bias_at = INPUTS * hidden;
+    let out_at = bias_at + hidden;
+    let out_bias_at = out_at + 2 * hidden;
+    let mut loss = 0f64;
+    let mut preds = Vec::with_capacity(indices.len());
+    let mut hidden_vals = [0f32; HIDDEN];
+    for &idx in indices {
+        let sample = &samples[idx as usize];
+        let mut features = [[0u16; MAX_PIECES]; 2];
+        let n = active_features(sample, &mut features);
+        let mut out = w[out_bias_at];
+        for p in 0..2 {
+            hidden_vals[..hidden].copy_from_slice(&w[bias_at..bias_at + hidden]);
+            for &f in &features[p][..n] {
+                let row = &w[f as usize * hidden..(f as usize + 1) * hidden];
+                for h in 0..hidden {
+                    hidden_vals[h] += row[h];
+                }
+            }
+            let output = &w[out_at + p * hidden..out_at + (p + 1) * hidden];
+            for h in 0..hidden {
+                out += hidden_vals[h].clamp(0.0, 1.0) * output[h];
+            }
+        }
+        let total = out * net_scale + hand_logit(hand_logits, idx as usize);
+        let diff = (sigmoid(total) - sample.target) as f64;
+        loss += diff * diff;
+        preds.push(total * scale);
+    }
+    finish_metrics(loss, &preds, samples, indices)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_sample(
     sample: Sample,
@@ -364,13 +497,14 @@ fn push_sample(
     rng: &mut Rng,
     valid: f32,
     valid_threshold: f64,
+    force_valid: bool,
 ) {
     let idx = samples.len();
     if idx >= u32::MAX as usize {
         panic!("too many positions");
     }
     samples.push(sample);
-    if valid > 0.0 && ((rng.next() >> 11) as f64) < valid_threshold {
+    if force_valid || (valid > 0.0 && ((rng.next() >> 11) as f64) < valid_threshold) {
         valid_indices.push(idx as u32);
     } else {
         train_order.push(idx as u32);
@@ -392,6 +526,7 @@ fn read_binary_file(
     stride: usize,
     seen: &mut u64,
     max_positions: usize,
+    force_valid: bool,
 ) {
     let file = File::open(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -419,7 +554,7 @@ fn read_binary_file(
                 continue;
             }
             if let Some(sample) = bullet_sample(record, lambda, scale) {
-                push_sample(sample, samples, train_order, valid_indices, rng, valid, valid_threshold);
+                push_sample(sample, samples, train_order, valid_indices, rng, valid, valid_threshold, force_valid);
             } else {
                 *skipped += 1;
             }
@@ -429,6 +564,50 @@ fn read_binary_file(
         }
         if filled < buffer.len() {
             break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_text_file(
+    path: &str,
+    lambda: f32,
+    scale: f32,
+    valid: f32,
+    valid_threshold: f64,
+    rng: &mut Rng,
+    samples: &mut Vec<Sample>,
+    train_order: &mut Vec<u32>,
+    valid_indices: &mut Vec<u32>,
+    skipped: &mut usize,
+    stride: usize,
+    seen: &mut u64,
+    max_positions: usize,
+    force_valid: bool,
+) {
+    let file = File::open(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut line = Vec::with_capacity(256);
+    loop {
+        if max_positions != 0 && samples.len() >= max_positions {
+            break;
+        }
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let take = (*seen as usize).is_multiple_of(stride);
+                *seen += 1;
+                if !take {
+                    continue;
+                }
+                if let Some(sample) = parse_line(&line, lambda, scale) {
+                    push_sample(sample, samples, train_order, valid_indices, rng, valid, valid_threshold, force_valid);
+                } else if !line.iter().all(u8::is_ascii_whitespace) {
+                    *skipped += 1;
+                }
+            }
+            Err(e) => panic!("cannot read {path}: {e}"),
         }
     }
 }
@@ -888,11 +1067,17 @@ fn main() {
         Some(at) => args[at + 1..].iter().take_while(|a| !a.starts_with("--")).collect(),
         None => Vec::new(),
     };
+    let valid_files: Vec<&String> = match args.iter().position(|a| a == "--valid-data") {
+        Some(at) => args[at + 1..].iter().take_while(|a| !a.starts_with("--")).collect(),
+        None => Vec::new(),
+    };
     let (Some(out), false) = (value("--out"), files.is_empty()) else {
         eprintln!("usage: train --data FILE [FILE ...] --out net.bin [--hidden 64] [--epochs 30]");
         eprintln!("             [--rate 0.001] [--scale 400] [--lambda 0.5] [--threads 4] [--batch 4096]");
         eprintln!("             [--valid 0.05] [--checkpoint FILE] [--schedule cosine|step] [--seed N]");
         eprintln!("             [--mode replace|residual|blend] [--alpha F] [--stride N] [--max-positions N]");
+        eprintln!("             [--target selfplay|distill] [--sf-labels] [--baseline FILE ...]");
+        eprintln!("             [--valid-data FILE ...]");
         std::process::exit(2);
     };
     let hidden: usize = value("--hidden").and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -907,7 +1092,31 @@ fn main() {
         eprintln!("--scale must be positive");
         std::process::exit(2);
     }
-    let lambda: f32 = value("--lambda").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    let sf_labels = args.iter().any(|a| a == "--sf-labels");
+    let target = if let Some(text) = value("--target") {
+        let target = match text.as_str() {
+            "selfplay" => Target::SelfPlay,
+            "distill" => Target::Distill,
+            other => {
+                eprintln!("--target must be selfplay or distill, not {other}");
+                std::process::exit(2);
+            }
+        };
+        if sf_labels && target != Target::Distill {
+            eprintln!("--sf-labels conflicts with --target selfplay");
+            std::process::exit(2);
+        }
+        target
+    } else if sf_labels {
+        Target::Distill
+    } else {
+        Target::SelfPlay
+    };
+    let lambda: f32 = value("--lambda").and_then(|v| v.parse().ok()).unwrap_or(default_lambda(target));
+    if !(0.0..=1.0).contains(&lambda) {
+        eprintln!("--lambda must be in [0, 1]");
+        std::process::exit(2);
+    }
     let mode = match value("--mode").as_deref().unwrap_or("replace") {
         "replace" => Mode::Replace,
         "residual" => Mode::Residual,
@@ -943,6 +1152,22 @@ fn main() {
         std::process::exit(2);
     }
     let checkpoint = value("--checkpoint");
+    let mut baselines: Vec<String> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--baseline" {
+            let Some(path) = args.get(i + 1) else {
+                eprintln!("--baseline needs a file");
+                std::process::exit(2);
+            };
+            baselines.push(path.clone());
+        } else if let Some(path) = arg.strip_prefix("--baseline=") {
+            if path.is_empty() {
+                eprintln!("--baseline needs a file");
+                std::process::exit(2);
+            }
+            baselines.push(path.to_string());
+        }
+    }
     let seed: u64 = value("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x2545_f491_4f6c_dd1d);
 
     let use_avx2 = {
@@ -963,10 +1188,11 @@ fn main() {
     let params = out_bias_at + 1;
 
     let mut rng = Rng::new(seed);
-    let text_bytes: u64 =
-        files.iter().filter(|f| !is_binary(f)).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
-    let binary_bytes: u64 =
-        files.iter().filter(|f| is_binary(f)).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+    let bytes_of = |paths: &[&String], binary: bool| -> u64 {
+        paths.iter().filter(|f| is_binary(f) == binary).filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum()
+    };
+    let text_bytes = bytes_of(&files, false) + bytes_of(&valid_files, false);
+    let binary_bytes = bytes_of(&files, true) + bytes_of(&valid_files, true);
     // datagen writes about 58 bytes per text line and 32 per binary record.
     let mut estimate = (text_bytes / 58 + binary_bytes / 32) as usize;
     if stride > 1 {
@@ -977,7 +1203,7 @@ fn main() {
     }
     let mut samples: Vec<Sample> = Vec::with_capacity(estimate + 1024);
     let mut train_order: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * (1.0 - valid as f64)) as usize);
-    let mut valid_indices: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * valid as f64) as usize + 1);
+    let mut valid_indices: Vec<u32> = Vec::with_capacity(((estimate + 1024) as f64 * valid as f64) as usize + 1024);
     let valid_threshold = valid as f64 * (1u64 << 53) as f64;
     let scale_f = scale as f32;
     let mut skipped_lines = 0usize;
@@ -1003,42 +1229,63 @@ fn main() {
                 stride,
                 &mut seen,
                 max_positions,
+                false,
             );
-            continue;
+        } else {
+            read_text_file(
+                file,
+                lambda,
+                scale_f,
+                valid,
+                valid_threshold,
+                &mut rng,
+                &mut samples,
+                &mut train_order,
+                &mut valid_indices,
+                &mut skipped_lines,
+                stride,
+                &mut seen,
+                max_positions,
+                false,
+            );
         }
-        let reader =
-            BufReader::with_capacity(1 << 20, File::open(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}")));
-        let mut reader = reader;
-        let mut line = Vec::with_capacity(256);
-        loop {
-            if max_positions != 0 && samples.len() >= max_positions {
-                break;
-            }
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let take = (seen as usize).is_multiple_of(stride);
-                    seen += 1;
-                    if !take {
-                        continue;
-                    }
-                    if let Some(sample) = parse_line(&line, lambda, scale_f) {
-                        push_sample(
-                            sample,
-                            &mut samples,
-                            &mut train_order,
-                            &mut valid_indices,
-                            &mut rng,
-                            valid,
-                            valid_threshold,
-                        );
-                    } else if !line.iter().all(u8::is_ascii_whitespace) {
-                        skipped_lines += 1;
-                    }
-                }
-                Err(e) => panic!("cannot read {file}: {e}"),
-            }
+    }
+    let mut seen_valid = 0u64;
+    for file in &valid_files {
+        if is_binary(file) {
+            read_binary_file(
+                file,
+                lambda,
+                scale_f,
+                0.0,
+                0.0,
+                &mut rng,
+                &mut samples,
+                &mut train_order,
+                &mut valid_indices,
+                &mut skipped_records,
+                1,
+                &mut seen_valid,
+                0,
+                true,
+            );
+        } else {
+            read_text_file(
+                file,
+                lambda,
+                scale_f,
+                0.0,
+                0.0,
+                &mut rng,
+                &mut samples,
+                &mut train_order,
+                &mut valid_indices,
+                &mut skipped_lines,
+                1,
+                &mut seen_valid,
+                0,
+                true,
+            );
         }
     }
     if skipped_lines > 0 {
@@ -1051,13 +1298,15 @@ fn main() {
 
     // Residual networks learn from `hand/scale` as a fixed added logit;
     // blend networks train on the full score and are scored held-out with
-    // the engine's blend of the two.
+    // the engine's blend of the two. Distillation uses the same target loss;
+    // only the score field's provenance and the default lambda differ.
     let mut hand_logits: Vec<f32> = Vec::new();
     let mut blend_logits: Vec<f32> = Vec::new();
+    let need_hands = mode != Mode::Replace || !baselines.is_empty() || target == Target::Distill;
+    let hands: Vec<i32> = if need_hands { samples.iter().map(sample_hand).collect() } else { Vec::new() };
     let (train_net_scale, eval_net_scale) = match mode {
         Mode::Replace => (1.0, 1.0),
         Mode::Residual | Mode::Blend => {
-            let hands: Vec<i32> = samples.iter().map(sample_hand).collect();
             if !valid_indices.is_empty() {
                 let valid_eval = capped_indices(&valid_indices, EVAL_CAP);
                 println!("hand baseline held out {:.6}", hand_loss(&hands, &samples, &valid_eval, scale_f));
@@ -1072,6 +1321,22 @@ fn main() {
             }
         }
     };
+    if target == Target::Distill && mode == Mode::Replace && !valid_indices.is_empty() {
+        let valid_eval = capped_indices(&valid_indices, EVAL_CAP);
+        println!("hand baseline held out {:.6}", hand_loss(&hands, &samples, &valid_eval, scale_f));
+    }
+    if !baselines.is_empty() && !valid_indices.is_empty() {
+        let valid_eval = capped_indices(&valid_indices, EVAL_CAP);
+        for path in &baselines {
+            let bytes = fs::read(path).unwrap_or_else(|e| panic!("cannot read baseline {path}: {e}"));
+            let net = Network::from_bytes(&bytes).unwrap_or_else(|e| panic!("cannot use baseline {path}: {e}"));
+            let metrics = baseline_metrics(&net, &hands, &samples, &valid_eval, scale_f);
+            println!(
+                "baseline {path} held out {:.6}, sd {:.1} cp, corr {:.4}",
+                metrics.loss, metrics.sd_cp, metrics.corr
+            );
+        }
+    }
     let train_hand_logits: &[f32] = if mode == Mode::Residual { &hand_logits } else { &[] };
     let eval_hand_logits: &[f32] = match mode {
         Mode::Residual => &hand_logits,
@@ -1218,6 +1483,11 @@ fn main() {
             let train_loss = eval_loss(use_avx2, hidden, w, &samples, &train_eval, eval_hand_logits, eval_net_scale);
             let held_loss = eval_loss(use_avx2, hidden, w, &samples, &valid_eval, eval_hand_logits, eval_net_scale);
             println!("epoch {epoch}: train {train_loss:.6}, held out {held_loss:.6} ({throughput:.0} samples/s)");
+            if target == Target::Distill {
+                let metrics =
+                    candidate_metrics(w, hidden, &samples, &valid_eval, eval_hand_logits, eval_net_scale, scale_f);
+                println!("held out metrics: sd {:.1} cp, corr {:.4}", metrics.sd_cp, metrics.corr);
+            }
             if let Some(path) = &checkpoint {
                 if !held_loss.is_finite() || held_loss < best {
                     best = held_loss;
@@ -1502,5 +1772,48 @@ mod tests {
         }
         record[26] = 3;
         assert!(bullet_sample(&record, 0.5, 400.0).is_none());
+    }
+
+    #[test]
+    fn distill_target_uses_side_to_move_score() {
+        let white = parse_line(b"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3;120;1.0", 0.0, 400.0)
+            .unwrap();
+        assert_eq!(white.raw_score, 120);
+        assert!((white.target - sigmoid(120.0 / 400.0)).abs() < 1e-6);
+        let black = parse_line(b"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3;120;1.0", 0.0, 400.0)
+            .unwrap();
+        assert_eq!(black.raw_score, -120);
+        assert!((black.target - sigmoid(-120.0 / 400.0)).abs() < 1e-6);
+
+        let mut record = [0u8; 32];
+        let occ = (1u64 << 4) | (1u64 << 60);
+        record[0..8].copy_from_slice(&occ.to_le_bytes());
+        record[8] = 5 | (13 << 4);
+        record[24..26].copy_from_slice(&(-200i16).to_le_bytes());
+        record[26] = 2;
+        let bullet = bullet_sample(&record, 0.0, 400.0).unwrap();
+        assert_eq!(bullet.raw_score, -200);
+        assert!((bullet.target - sigmoid(-200.0 / 400.0)).abs() < 1e-6);
+        assert_eq!(default_lambda(Target::SelfPlay), 0.5);
+        assert_eq!(default_lambda(Target::Distill), 0.0);
+    }
+
+    #[test]
+    fn baseline_network_cp_combines_with_hand() {
+        let fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+        let sample = parse_line(format!("{fen};60;1.0").as_bytes(), 0.0, 400.0).unwrap();
+        let hand = hand_eval(&Position::from_fen(fen).unwrap());
+        let net = Network {
+            feature_weights: vec![0; INPUTS * 64],
+            feature_bias: [0; HIDDEN],
+            output_weights: [0; 2 * HIDDEN],
+            output_bias: 0,
+            scale: 400,
+            mode: Mode::Residual,
+            alpha_milli: 1000,
+        };
+        assert_eq!(network_cp(&net, &sample, hand), hand);
+        let replace = Network { mode: Mode::Replace, ..net };
+        assert_eq!(network_cp(&replace, &sample, hand), 0);
     }
 }

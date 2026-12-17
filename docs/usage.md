@@ -127,6 +127,26 @@ evaluation. `--mode residual --alpha F` writes a `CRES` network trained on the l
 to the hand-written evaluation, and `--mode blend --alpha F` blends the two at inference;
 `--stride N` and `--max-positions N` bound a run. All load with `setoption name EvalFile`.
 
+## Distillation
+
+`sflabel` labels positions from the same files with Stockfish 19's evaluation and writes
+32-byte bulletformat records with the score field replaced by the side-to-move Stockfish
+centipawn label (capped at 3000 by default). Each worker keeps one Stockfish process alive;
+`--method eval` uses the static evaluation, and `--method depth`/`nodes` use a shallow search.
+
+```
+engine/target/release/sflabel --data data/pos.0 data/pos.1 --out labels.bin \
+  --stockfish "$HOME/.cache/chess-engine/tools/stockfish" --method eval --workers 2
+engine/target/release/train --data labels.bin --out net.bin \
+  --target distill --mode residual --alpha 1.0 --lambda 0
+```
+
+`--target distill` (or `--sf-labels`) uses `sigmoid(sf_cp / scale)` as the target, with
+`--lambda F` optionally blending in the preserved game result. `--valid-data FILE ...` sets a
+fixed held-out slice and `--baseline FILE` reports another network's loss, score SD and
+correlation on that slice. See [distillation.md](distillation.md) for the method, measured
+throughput, sources, pilot numbers and the full-run plan.
+
 ## Tests
 
 The tests are few on purpose. The move generator is checked against the published node counts
