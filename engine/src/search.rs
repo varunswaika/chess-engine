@@ -845,6 +845,7 @@ impl Searcher {
         if list_len == 0 {
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
+        let quiet_bases = QuietBases::new(pos, ply, pawn_key, &self.played);
         {
             let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
             score_moves(
@@ -855,13 +856,12 @@ impl Searcher {
                 ply,
                 self.killers[ply],
                 counter,
+                quiet_bases,
                 &self.history,
                 &self.piece_history,
                 &self.pawn_history,
-                pawn_key,
                 &self.capture_history,
                 &self.continuation,
-                &self.played,
                 self.root_best,
             );
         }
@@ -963,18 +963,15 @@ impl Searcher {
             if let Some(hash) = pos.child_hash(m) {
                 self.tt.prefetch(hash);
             }
-            let quiet_history = if quiet && searched > 0 && depth >= 3 && !in_check {
-                quiet_score(
-                    pos,
-                    m,
-                    ply,
+            let quiet_history = if quiet && searched >= 2 && depth >= 3 && !in_check {
+                let quiet = QuietScorer::with_bases(
+                    quiet_bases,
                     &self.history,
                     &self.piece_history,
                     &self.pawn_history,
-                    pawn_key,
                     &self.continuation,
-                    &self.played,
-                )
+                );
+                quiet.score(pos, m)
             } else {
                 0
             };
@@ -1313,6 +1310,7 @@ impl Searcher {
         }
         if in_check {
             let counter = if ply == 0 { Move::NONE } else { counter_move(self.played[ply - 1], &self.counters) };
+            let bases = QuietBases::new(pos, ply, pawn_key, &self.played);
             score_moves(
                 pos,
                 &self.moves[ply],
@@ -1321,13 +1319,12 @@ impl Searcher {
                 ply,
                 self.killers[ply],
                 counter,
+                bases,
                 &self.history,
                 &self.piece_history,
                 &self.pawn_history,
-                pawn_key,
                 &self.capture_history,
                 &self.continuation,
-                &self.played,
                 Move::NONE,
             );
         } else {
@@ -1542,63 +1539,69 @@ fn counter_move(index: usize, counters: &[[Move; 64]; 12]) -> Move {
 }
 
 /// The node-constant parts of quiet move scoring.
-struct QuietScorer<'a> {
+#[derive(Clone, Copy)]
+struct QuietBases {
     side: usize,
     side_base: usize,
-    history: &'a [i16],
-    piece_history: &'a [i16],
-    pawn_history: &'a [i16],
     pawn_base: usize,
-    continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
-    continuation_bases: [Option<usize>; CONTINUATION_PLIES],
+    continuation_bases: [usize; CONTINUATION_PLIES],
 }
 
-impl<'a> QuietScorer<'a> {
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn new(
-        pos: &Position,
-        ply: usize,
-        history: &'a [i16],
-        piece_history: &'a [i16],
-        pawn_history: &'a [i16],
-        pawn_key: u64,
-        continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
-        played: &[usize; MAX_PLY],
-    ) -> QuietScorer<'a> {
+const NO_CONTINUATION: usize = usize::MAX;
+
+impl QuietBases {
+    #[inline]
+    fn new(pos: &Position, ply: usize, pawn_key: u64, played: &[usize; MAX_PLY]) -> QuietBases {
         let side = pos.side;
         let side_base = side * 6 * 64;
-        let mut continuation_bases = [None; CONTINUATION_PLIES];
+        let mut continuation_bases = [NO_CONTINUATION; CONTINUATION_PLIES];
         // Plies 1, 2, 4, 6, stopping at the root or a null move.
         if ply >= 1 && played[ply - 1] != NO_COUNTER {
-            continuation_bases[0] = Some(played[ply - 1] * PIECE_TO + side_base);
+            continuation_bases[0] = played[ply - 1] * PIECE_TO + side_base;
             if ply >= 2 && played[ply - 2] != NO_COUNTER {
-                continuation_bases[1] = Some(played[ply - 2] * PIECE_TO + side_base);
+                continuation_bases[1] = played[ply - 2] * PIECE_TO + side_base;
                 if ply >= 4 && played[ply - 3] != NO_COUNTER && played[ply - 4] != NO_COUNTER {
-                    continuation_bases[2] = Some(played[ply - 4] * PIECE_TO + side_base);
+                    continuation_bases[2] = played[ply - 4] * PIECE_TO + side_base;
                     if ply >= 6 && played[ply - 5] != NO_COUNTER && played[ply - 6] != NO_COUNTER {
-                        continuation_bases[3] = Some(played[ply - 6] * PIECE_TO + side_base);
+                        continuation_bases[3] = played[ply - 6] * PIECE_TO + side_base;
                     }
                 }
             }
         }
-        QuietScorer {
+        QuietBases {
             side,
             side_base,
-            history,
-            piece_history,
-            pawn_history,
             pawn_base: (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + side_base,
-            continuation,
             continuation_bases,
         }
+    }
+}
+
+struct QuietScorer<'a> {
+    bases: QuietBases,
+    history: &'a [i16],
+    piece_history: &'a [i16],
+    pawn_history: &'a [i16],
+    continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
+}
+
+impl<'a> QuietScorer<'a> {
+    #[inline]
+    fn with_bases(
+        bases: QuietBases,
+        history: &'a [i16],
+        piece_history: &'a [i16],
+        pawn_history: &'a [i16],
+        continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
+    ) -> QuietScorer<'a> {
+        QuietScorer { bases, history, piece_history, pawn_history, continuation }
     }
 
     /// History, piece-to, pawn-structure and continuation history together.
     #[inline(always)]
     #[allow(unsafe_code)]
     fn score(&self, pos: &Position, m: Move) -> i32 {
-        let side = self.side;
+        let side = self.bases.side;
         let piece = pos.board[m.from()] as usize;
         let to = m.to();
         debug_assert!(side < 2 && piece < 6 && to < 64);
@@ -1606,26 +1609,30 @@ impl<'a> QuietScorer<'a> {
         // SAFETY: a legal move starts on a piece square, and every history
         // table has one entry for each (side, piece, square) combination.
         let history_index = (side * 64 + m.from()) * 64 + to;
-        let piece_index = self.side_base + piece_to;
-        let pawn_index = self.pawn_base + piece_to;
+        let piece_index = self.bases.side_base + piece_to;
+        let pawn_index = self.bases.pawn_base + piece_to;
         debug_assert!(history_index < self.history.len() && piece_index < self.piece_history.len());
         debug_assert!(pawn_index < self.pawn_history.len());
         let mut score = 2 * unsafe { *self.history.get_unchecked(history_index) } as i32
             + unsafe { *self.piece_history.get_unchecked(piece_index) } as i32
             + 2 * unsafe { *self.pawn_history.get_unchecked(pawn_index) } as i32;
-        if let Some(base) = self.continuation_bases[0] {
+        let base = self.bases.continuation_bases[0];
+        if base != NO_CONTINUATION {
             let index = base + piece_to;
             debug_assert!(index < PIECE_TO * PIECE_TO);
             score += 2 * unsafe { *self.continuation[0].get_unchecked(index) } as i32;
-            if let Some(base) = self.continuation_bases[1] {
+            let base = self.bases.continuation_bases[1];
+            if base != NO_CONTINUATION {
                 let index = base + piece_to;
                 debug_assert!(index < PIECE_TO * PIECE_TO);
                 score += unsafe { *self.continuation[1].get_unchecked(index) } as i32;
-                if let Some(base) = self.continuation_bases[2] {
+                let base = self.bases.continuation_bases[2];
+                if base != NO_CONTINUATION {
                     let index = base + piece_to;
                     debug_assert!(index < PIECE_TO * PIECE_TO);
                     score += unsafe { *self.continuation[2].get_unchecked(index) } as i32;
-                    if let Some(base) = self.continuation_bases[3] {
+                    let base = self.bases.continuation_bases[3];
+                    if base != NO_CONTINUATION {
                         let index = base + piece_to;
                         debug_assert!(index < PIECE_TO * PIECE_TO);
                         score += unsafe { *self.continuation[3].get_unchecked(index) } as i32;
@@ -1639,6 +1646,7 @@ impl<'a> QuietScorer<'a> {
 
 /// History, piece-to, pawn-structure and continuation history together: the
 /// order of quiet moves.
+#[cfg(test)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn quiet_score(
@@ -1652,7 +1660,8 @@ fn quiet_score(
     continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
 ) -> i32 {
-    QuietScorer::new(pos, ply, history, piece_history, pawn_history, pawn_key, continuation, played).score(pos, m)
+    let bases = QuietBases::new(pos, ply, pawn_key, played);
+    QuietScorer::with_bases(bases, history, piece_history, pawn_history, continuation).score(pos, m)
 }
 
 /// The continuation slots at plies `CONTINUATION_BACKS`; a null move or the
@@ -1695,16 +1704,15 @@ fn score_moves(
     ply: usize,
     killers: [Move; 2],
     counter: Move,
+    bases: QuietBases,
     history: &[i16],
     piece_history: &[i16],
     pawn_history: &[i16],
-    pawn_key: u64,
     capture_history: &[i16],
     continuation: &[Vec<i16>; CONTINUATION_PLIES],
-    played: &[usize; MAX_PLY],
     root_best: Move,
 ) {
-    let quiet = QuietScorer::new(pos, ply, history, piece_history, pawn_history, pawn_key, continuation, played);
+    let quiet = QuietScorer::with_bases(bases, history, piece_history, pawn_history, continuation);
     let root_best = if ply == 0 { root_best } else { Move::NONE };
     for (slot, &m) in scores.iter_mut().zip(list.as_slice()) {
         let kind = m.kind();
@@ -2154,6 +2162,8 @@ mod tests {
 
         let list = crate::movegen::legal_moves(&pos);
         let mut scores = [0i32; 256];
+        let pawn_key = Searcher::pawn_key(&pos);
+        let bases = QuietBases::new(&pos, 0, pawn_key, &searcher.played);
         score_moves(
             &pos,
             &list,
@@ -2162,13 +2172,12 @@ mod tests {
             0,
             [Move::NONE; 2],
             Move::NONE,
+            bases,
             &searcher.history,
             &searcher.piece_history,
             &searcher.pawn_history,
-            Searcher::pawn_key(&pos),
             &searcher.capture_history,
             &searcher.continuation,
-            &searcher.played,
             Move::NONE,
         );
         let score = |target: Move| {
@@ -2192,6 +2201,7 @@ mod tests {
         searcher.counters[previous / 64][previous % 64] = counter;
         let mut scores = [0i32; 256];
         let pawn_key = Searcher::pawn_key(&pos);
+        let bases = QuietBases::new(&pos, 1, pawn_key, &searcher.played);
         score_moves(
             &pos,
             &list,
@@ -2200,13 +2210,12 @@ mod tests {
             1,
             searcher.killers[1],
             counter,
+            bases,
             &searcher.history,
             &searcher.piece_history,
             &searcher.pawn_history,
-            pawn_key,
             &searcher.capture_history,
             &searcher.continuation,
-            &searcher.played,
             Move::NONE,
         );
         assert_eq!(scores[list.as_slice().iter().position(|&m| m == tt).unwrap()], TT_MOVE_SCORE);
@@ -2218,13 +2227,12 @@ mod tests {
             1,
             searcher.killers[1],
             counter,
+            bases,
             &searcher.history,
             &searcher.piece_history,
             &searcher.pawn_history,
-            pawn_key,
             &searcher.capture_history,
             &searcher.continuation,
-            &searcher.played,
             Move::NONE,
         );
         let score = |target: Move| scores[list.as_slice().iter().position(|&m| m == target).unwrap()];
