@@ -97,7 +97,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
     // cannot hide from a slider behind itself.
     let without_king = occupied ^ bit(king);
     for to in bits(king_attacks(king) & !ours & wanted) {
-        if pos.attackers_to(to, without_king) & theirs == 0 {
+        if pos.attackers_to_colour(to, without_king, them) == 0 {
             list.push(king, to, kind(to));
         }
     }
@@ -163,7 +163,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
             let to = pos.ep as usize;
             let captured = bit(to ^ 8);
             let after = (occupied ^ bit(from) ^ captured) | bit(to);
-            if pos.attackers_to(king, after) & theirs & !captured == 0 {
+            if pos.attackers_to_colour(king, after, them) & !captured == 0 {
                 list.push(from, to, Move::EN_PASSANT);
             }
         }
@@ -173,7 +173,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, captures_only: bool) {
     // nothing between king and rook.
     if !captures_only && checkers == 0 {
         let rights = pos.castling >> (2 * us);
-        let safe = |sq: usize| pos.attackers_to(sq, occupied) & theirs == 0;
+        let safe = |sq: usize| pos.attackers_to_colour(sq, occupied, them) == 0;
         if rights & 1 != 0 && occupied & (0b11 << (king + 1)) == 0 && safe(king + 1) && safe(king + 2) {
             list.push(king, king + 2, Move::CASTLE_KING);
         }

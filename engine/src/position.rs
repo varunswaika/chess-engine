@@ -281,7 +281,7 @@ impl Position {
         pos.hash = pos.compute_hash();
         // The side that just moved cannot have left its king in check.
         let king = pos.king_square(pos.side ^ 1);
-        if pos.attackers_to(king, pos.occupied()) & pos.colours[pos.side] != 0 {
+        if pos.attackers_to_colour(king, pos.occupied(), pos.side) != 0 {
             return Err("the side not to move is in check".into());
         }
         Ok(pos)
@@ -582,10 +582,23 @@ impl Position {
             | (rook_attacks(sq, occupied) & straight)
     }
 
+    /// Pieces of `colour` that attack a square, given the occupancy.
+    #[inline]
+    pub fn attackers_to_colour(&self, sq: usize, occupied: u64, colour: usize) -> u64 {
+        let ours = self.colours[colour];
+        let diagonal = (self.pieces[BISHOP] | self.pieces[QUEEN]) & ours;
+        let straight = (self.pieces[ROOK] | self.pieces[QUEEN]) & ours;
+        (pawn_attacks(colour ^ 1, sq) & self.pieces[PAWN] & ours)
+            | (knight_attacks(sq) & self.pieces[KNIGHT] & ours)
+            | (king_attacks(sq) & self.pieces[KING] & ours)
+            | (bishop_attacks(sq, occupied) & diagonal)
+            | (rook_attacks(sq, occupied) & straight)
+    }
+
     /// Enemy pieces giving check to the side to move.
     #[inline]
     pub fn checkers(&self) -> u64 {
-        self.attackers_to(self.king_square(self.side), self.occupied()) & self.colours[self.side ^ 1]
+        self.attackers_to_colour(self.king_square(self.side), self.occupied(), self.side ^ 1)
     }
 
     #[inline]
@@ -634,7 +647,7 @@ impl Position {
             return true;
         }
         // A move can also uncover a check from a piece left behind.
-        self.attackers_to(enemy_king, occupied) & self.colours[us] & !moved_mask != 0
+        self.attackers_to_colour(enemy_king, occupied, us) & !moved_mask != 0
     }
 
     /// True when `capturer` has a legal en passant capture onto `ep`.
@@ -648,7 +661,7 @@ impl Position {
         let occupied = self.occupied();
         bits(froms).any(|from| {
             let after = (occupied ^ bit(from) ^ bit(captured)) | bit(ep);
-            self.attackers_to(king, after) & self.colours[capturer ^ 1] & !bit(captured) == 0
+            self.attackers_to_colour(king, after, capturer ^ 1) & !bit(captured) == 0
         })
     }
 
