@@ -576,6 +576,15 @@ impl Position {
         (2..=limit).step_by(2).filter(|i| self.stack[n - i].hash == self.hash).count()
     }
 
+    /// Whether this exact position has occurred earlier in the game or on
+    /// the line being searched.
+    #[inline]
+    pub fn has_repetition(&self) -> bool {
+        let n = self.stack.len();
+        let limit = (self.halfmove as usize).min(n);
+        (2..=limit).step_by(2).any(|i| self.stack[n - i].hash == self.hash)
+    }
+
     /// Number of moves played since the position was set up.
     pub fn ply(&self) -> usize {
         self.stack.len()
@@ -727,16 +736,31 @@ impl Position {
         }
         let (from, to) = (m.from(), m.to());
         let en_passant = m.kind() == Move::EN_PASSANT;
-        let captured_sq = if en_passant { to ^ 8 } else { to };
-        let victim = if en_passant { SEE_VALUE[PAWN] } else { SEE_VALUE[self.board[to] as usize] };
-        let mut swap = victim - threshold;
+        let victim_sq = if en_passant { to ^ 8 } else { to };
+        let victim = if en_passant { SEE_VALUE[PAWN] } else { SEE_VALUE[self.board[victim_sq] as usize] };
+        let swap = victim - threshold;
         if swap < 0 {
             return false;
         }
-        swap = SEE_VALUE[self.board[from] as usize] - swap;
+        let swap = SEE_VALUE[self.board[from] as usize] - swap;
         if swap <= 0 {
             return true;
         }
+        self.see_after_swap(from, to, en_passant, swap)
+    }
+
+    /// Whether a capture is worth at least zero by static exchange
+    /// evaluation, with the capture's squares already decoded.
+    #[inline]
+    pub fn see_capture_wins(&self, from: usize, to: usize, en_passant: bool) -> bool {
+        let captured_sq = if en_passant { to ^ 8 } else { to };
+        let victim = if en_passant { SEE_VALUE[PAWN] } else { SEE_VALUE[self.board[captured_sq] as usize] };
+        let swap = SEE_VALUE[self.board[from] as usize] - victim;
+        swap <= 0 || self.see_after_swap(from, to, en_passant, swap)
+    }
+
+    fn see_after_swap(&self, from: usize, to: usize, en_passant: bool, mut swap: i32) -> bool {
+        let captured_sq = if en_passant { to ^ 8 } else { to };
         let mut occupied = (self.occupied() ^ bit(from) ^ if en_passant { bit(captured_sq) } else { 0 }) | bit(to);
         let mut attackers = self.attackers_to(to, occupied);
         let diagonal = self.pieces[BISHOP] | self.pieces[QUEEN];

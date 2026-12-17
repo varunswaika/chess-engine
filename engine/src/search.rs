@@ -537,8 +537,9 @@ impl Searcher {
     /// draw at once; waiting for the third occurrence would only make the
     /// search see the same thing later. Checkmate on the hundredth half-move
     /// still wins.
-    fn terminal_score(pos: &mut Position, ply: usize) -> Option<i32> {
-        if (pos.halfmove >= 4 && pos.repetitions() > 0) || pos.insufficient_material() {
+    #[inline]
+    fn terminal_score(pos: &Position, ply: usize) -> Option<i32> {
+        if (pos.halfmove >= 4 && pos.has_repetition()) || pos.insufficient_material() {
             return Some(0);
         }
         if pos.halfmove >= 100 {
@@ -699,7 +700,7 @@ impl Searcher {
             depth += 1;
         }
         if depth <= 0 {
-            return self.quiesce(pos, alpha, beta, ply);
+            return self.quiesce_in(pos, alpha, beta, ply, Some(in_check));
         }
 
         self.nodes += 1;
@@ -778,7 +779,7 @@ impl Searcher {
                 // captures cannot reach it before failing low.
                 let razor = RAZOR_BASE + RAZOR_DEPTH * depth * depth;
                 if alpha.abs() < MATE_BOUND - razor && static_eval < alpha - razor {
-                    let value = self.quiesce(pos, alpha - 1, alpha, ply);
+                    let value = self.quiesce_in(pos, alpha - 1, alpha, ply, Some(false));
                     if self.aborted {
                         return 0;
                     }
@@ -980,7 +981,6 @@ impl Searcher {
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             self.played_move[ply] = m;
-            let gives_check = pos.in_check();
             let mut score;
             if searched == 0 {
                 score = -self.negamax(pos, new_depth, -beta, -alpha, ply + 1, true, !pv_node && !cut_node);
@@ -989,7 +989,7 @@ impl Searcher {
                 // zero window, and late quiet or losing moves to a reduced
                 // depth. Only a surprise is searched again properly.
                 let mut reduction = 0;
-                if depth >= 3 && searched >= 2 && quiet && !in_check && !gives_check {
+                if depth >= 3 && searched >= 2 && quiet && !in_check && !pos.in_check() {
                     let killer = self.scores[slot][i] >= KILLER_SCORE - 1;
                     reduction = self.late_move_reduction(
                         depth,
@@ -1208,7 +1208,7 @@ impl Searcher {
             }
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
-            let mut value = -self.quiesce(pos, -threshold, -threshold + 1, ply + 1);
+            let mut value = -self.quiesce_in(pos, -threshold, -threshold + 1, ply + 1, None);
             if self.aborted {
                 pos.unmake(m);
                 return None;
@@ -1232,7 +1232,20 @@ impl Searcher {
     /// Plays out captures until the position is quiet, so the evaluation is
     /// never taken in the middle of an exchange. In check every legal evasion
     /// is searched and there is no standing pat.
-    fn quiesce(&mut self, pos: &mut Position, mut alpha: i32, mut beta: i32, ply: usize) -> i32 {
+    #[cfg(test)]
+    #[inline(always)]
+    fn quiesce(&mut self, pos: &mut Position, alpha: i32, beta: i32, ply: usize) -> i32 {
+        self.quiesce_in(pos, alpha, beta, ply, None)
+    }
+
+    fn quiesce_in(
+        &mut self,
+        pos: &mut Position,
+        mut alpha: i32,
+        mut beta: i32,
+        ply: usize,
+        known_in_check: Option<bool>,
+    ) -> i32 {
         self.nodes += 1;
         if self.nodes >= self.node_limit || self.nodes & 1023 == 0 {
             self.check_limits();
@@ -1252,9 +1265,7 @@ impl Searcher {
             return alpha;
         }
 
-        let in_check = pos.in_check();
         let pv_node = beta - alpha > 1;
-        let pawn_key = Self::pawn_key(pos);
         let entry = self.tt.probe(pos.hash);
         let tt_move = entry.map_or(Move::NONE, |e| e.best);
         if let Some(entry) = entry {
@@ -1268,6 +1279,8 @@ impl Searcher {
                 return score;
             }
         }
+        let in_check = known_in_check.unwrap_or_else(|| pos.in_check());
+        let pawn_key = Self::pawn_key(pos);
 
         // In check there is no "standing pat": every evasion must be tried.
         let raw_eval = if in_check {
@@ -1375,7 +1388,7 @@ impl Searcher {
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             self.played_move[ply] = m;
-            let score = -self.quiesce(pos, -beta, -alpha, ply + 1);
+            let score = -self.quiesce_in(pos, -beta, -alpha, ply + 1, None);
             pos.unmake(m);
             if self.aborted {
                 return 0;
@@ -1557,7 +1570,7 @@ struct QuietScorer<'a> {
 
 impl<'a> QuietScorer<'a> {
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     fn new(
         pos: &Position,
         ply: usize,
@@ -1594,23 +1607,39 @@ impl<'a> QuietScorer<'a> {
     }
 
     /// History, piece-to, pawn-structure and continuation history together.
-    #[inline]
+    #[inline(always)]
+    #[allow(unsafe_code)]
     fn score(&self, pos: &Position, m: Move) -> i32 {
         let side = self.side;
         let piece = pos.board[m.from()] as usize;
         let to = m.to();
+        debug_assert!(side < 2 && piece < 6 && to < 64);
         let piece_to = (side * 6 + piece) * 64 + to;
-        let mut score = 2 * self.history[(side * 64 + m.from()) * 64 + to] as i32
-            + self.piece_history[piece_to] as i32
-            + 2 * self.pawn_history[self.pawn_base + piece_to] as i32;
+        // SAFETY: a legal move starts on a piece square, and every history
+        // table has one entry for each (side, piece, square) combination.
+        let history_index = (side * 64 + m.from()) * 64 + to;
+        let pawn_index = self.pawn_base + piece_to;
+        debug_assert!(history_index < self.history.len() && piece_to < self.piece_history.len());
+        debug_assert!(pawn_index < self.pawn_history.len());
+        let mut score = 2 * unsafe { *self.history.get_unchecked(history_index) } as i32
+            + unsafe { *self.piece_history.get_unchecked(piece_to) } as i32
+            + 2 * unsafe { *self.pawn_history.get_unchecked(pawn_index) } as i32;
         if let Some(base) = self.continuation_bases[0] {
-            score += 2 * self.continuation[0][base + piece_to] as i32;
+            let index = base + piece_to;
+            debug_assert!(index < PIECE_TO * PIECE_TO);
+            score += 2 * unsafe { *self.continuation[0].get_unchecked(index) } as i32;
             if let Some(base) = self.continuation_bases[1] {
-                score += self.continuation[1][base + piece_to] as i32;
+                let index = base + piece_to;
+                debug_assert!(index < PIECE_TO * PIECE_TO);
+                score += unsafe { *self.continuation[1].get_unchecked(index) } as i32;
                 if let Some(base) = self.continuation_bases[2] {
-                    score += self.continuation[2][base + piece_to] as i32;
+                    let index = base + piece_to;
+                    debug_assert!(index < PIECE_TO * PIECE_TO);
+                    score += unsafe { *self.continuation[2].get_unchecked(index) } as i32;
                     if let Some(base) = self.continuation_bases[3] {
-                        score += self.continuation[3][base + piece_to] as i32;
+                        let index = base + piece_to;
+                        debug_assert!(index < PIECE_TO * PIECE_TO);
+                        score += unsafe { *self.continuation[3].get_unchecked(index) } as i32;
                     }
                 }
             }
@@ -1668,6 +1697,7 @@ fn continuation_slots_of(
 /// opponent's last move, quiet moves by how often they have caused cutoffs
 /// (alone and after the last two moves played), and last the losing captures.
 #[allow(clippy::too_many_arguments)]
+#[allow(unsafe_code)]
 fn score_moves(
     pos: &Position,
     list: &MoveList,
@@ -1686,13 +1716,14 @@ fn score_moves(
     root_best: Move,
 ) {
     let quiet = QuietScorer::new(pos, ply, history, piece_history, pawn_history, pawn_key, continuation, played);
-    for (i, &m) in list.as_slice().iter().enumerate() {
-        scores[i] = if ply == 0 && m == root_best {
+    let root_best = if ply == 0 { root_best } else { Move::NONE };
+    for (slot, &m) in scores.iter_mut().zip(list.as_slice()) {
+        let kind = m.kind();
+        *slot = if m == root_best {
             TT_MOVE_SCORE + 1
         } else if m == tt_move {
             TT_MOVE_SCORE
-        } else if !m.is_quiet() {
-            let kind = m.kind();
+        } else if kind >= Move::CAPTURE {
             let from = m.from();
             let to = m.to();
             let piece = pos.board[from] as usize;
@@ -1701,12 +1732,18 @@ fn score_moves(
             let captured = if kind == Move::EN_PASSANT { PAWN } else { target };
             let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
             let gain = victim * 8 - piece as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
-            let history = capture_history[((pos.side * 6 + piece) * 64 + to) * 6 + target % 6] as i32;
+            debug_assert!(pos.side < 2 && piece < 6 && to < 64);
+            let capture_index = ((pos.side * 6 + piece) * 64 + to) * 6 + target % 6;
+            // SAFETY: legal moves start on a piece square; the table has one
+            // entry for every (side, piece, target, victim type).
+            debug_assert!(capture_index < capture_history.len());
+            let history = unsafe { *capture_history.get_unchecked(capture_index) } as i32;
             let score = gain * 1024 + history / 16;
-            if !pos.see_at_least(m, 0) {
-                score - CAPTURE_SCORE
-            } else {
+            let capture = kind == Move::CAPTURE || kind == Move::EN_PASSANT;
+            if !capture || pos.see_capture_wins(from, to, kind == Move::EN_PASSANT) {
                 score + CAPTURE_SCORE
+            } else {
+                score - CAPTURE_SCORE
             }
         } else if m == killers[0] {
             KILLER_SCORE + 1
