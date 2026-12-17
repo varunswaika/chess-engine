@@ -13,15 +13,29 @@ use crate::weights::{ENDGAME, MATERIAL, MIDDLEGAME, WEIGHTS};
 pub const PHASE_WEIGHT: [i32; 6] = [0, 1, 1, 2, 4, 0];
 pub const MAX_PHASE: i32 = 24;
 
-/// Material plus square value of one piece, signed for its colour.
-#[inline]
-pub fn piece_square(colour: usize, piece: usize, sq: usize) -> (i32, i32) {
-    if colour == WHITE {
-        let i = sq ^ 56;
-        (MATERIAL[piece].0 + MIDDLEGAME[piece][i], MATERIAL[piece].1 + ENDGAME[piece][i])
-    } else {
-        (-MATERIAL[piece].0 - MIDDLEGAME[piece][sq], -MATERIAL[piece].1 - ENDGAME[piece][sq])
+/// Material plus square value of each piece, signed for its colour.
+const PIECE_SQUARE: [[[(i32, i32); 64]; 6]; 2] = {
+    let mut table = [[[(0, 0); 64]; 6]; 2];
+    let mut piece = 0;
+    while piece < 6 {
+        let mut sq = 0;
+        while sq < 64 {
+            let white = sq ^ 56;
+            table[WHITE][piece][sq] =
+                (MATERIAL[piece].0 + MIDDLEGAME[piece][white], MATERIAL[piece].1 + ENDGAME[piece][white]);
+            table[BLACK][piece][sq] =
+                (-MATERIAL[piece].0 - MIDDLEGAME[piece][sq], -MATERIAL[piece].1 - ENDGAME[piece][sq]);
+            sq += 1;
+        }
+        piece += 1;
     }
+    table
+};
+
+/// Material plus square value of one piece, signed for its colour.
+#[inline(always)]
+pub fn piece_square(colour: usize, piece: usize, sq: usize) -> (i32, i32) {
+    PIECE_SQUARE[colour][piece][sq]
 }
 
 // The terms beyond material and squares. Each is a feature with a count
