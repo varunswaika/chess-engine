@@ -903,9 +903,13 @@ impl Searcher {
                         continue;
                     }
                 }
-                // Moves that lose material on the spot.
+                // Moves that lose material on the spot. A capture already
+                // classified as winning by score_moves passed SEE >= 0 and so
+                // also passes this negative threshold.
                 let threshold = if quiet { -60 * depth } else { -30 * depth * depth };
-                if !pos.see_at_least(m, threshold) {
+                if (quiet || !is_winning_capture_score(self.scores[slot][i]))
+                    && !pos.see_at_least(m, threshold)
+                {
                     continue;
                 }
             }
@@ -1351,7 +1355,9 @@ impl Searcher {
                 {
                     continue;
                 }
-                if !pos.see_at_least(m, see_threshold) {
+                if !is_winning_capture_score(self.scores[ply][i])
+                    && !pos.see_at_least(m, see_threshold)
+                {
                     continue;
                 }
             }
@@ -1737,6 +1743,13 @@ fn score_from_tt(score: i32, ply: usize, halfmove: usize) -> i32 {
     }
 }
 
+/// True when score_moves marked this capture as winning by SEE (the
+/// CAPTURE_SCORE offset added on top of the MVV-LVA and history score).
+#[inline]
+fn is_winning_capture_score(score: i32) -> bool {
+    (CAPTURE_SCORE..2 * CAPTURE_SCORE).contains(&score)
+}
+
 /// Selection sort step: bring the best remaining move to position `i`.
 #[inline]
 fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
@@ -1783,6 +1796,16 @@ mod tests {
             pos.make(m);
         }
         assert_eq!(Searcher::new(1).quiesce(&mut pos, -MATE, MATE, 1), 0);
+    }
+
+    #[test]
+    fn winning_capture_score_distinguishes_see_buckets() {
+        assert!(is_winning_capture_score(CAPTURE_SCORE));
+        assert!(is_winning_capture_score(CAPTURE_SCORE + 100_000));
+        assert!(!is_winning_capture_score(CAPTURE_SCORE - 1));
+        assert!(!is_winning_capture_score(-CAPTURE_SCORE + 100_000));
+        assert!(!is_winning_capture_score(TT_MOVE_SCORE));
+        assert!(!is_winning_capture_score(KILLER_SCORE));
     }
 
     #[test]
