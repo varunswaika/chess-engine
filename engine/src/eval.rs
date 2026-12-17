@@ -332,14 +332,13 @@ fn mop_up(pos: &Position, winner: usize) -> i32 {
 /// The hand-written evaluation, in centipawns for the side to move.
 pub fn hand_eval(pos: &Position) -> i32 {
     let (mut mg, mut eg) = (pos.mg, pos.eg);
-    terms(pos, WHITE, &mut |feature, count| {
+    let mut counts = [0i32; FEATURES];
+    terms(pos, WHITE, &mut |feature, count| counts[feature] += count);
+    terms(pos, BLACK, &mut |feature, count| counts[feature] -= count);
+    for (feature, &count) in counts.iter().enumerate() {
         mg += WEIGHTS[feature].0 * count;
         eg += WEIGHTS[feature].1 * count;
-    });
-    terms(pos, BLACK, &mut |feature, count| {
-        mg -= WEIGHTS[feature].0 * count;
-        eg -= WEIGHTS[feature].1 * count;
-    });
+    }
     let phase = pos.phase.clamp(0, MAX_PHASE);
     let mut score = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
     if pos.pieces[PAWN] == 0 && score.abs() >= 300 {
