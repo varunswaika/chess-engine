@@ -46,8 +46,9 @@ engine/target/release/uci
 Supported: `uci`, `isready`, `ucinewgame`, `setoption name Threads|Hash|EvalFile|BookFile|BookDepth|BookRandom|SyzygyPath|SyzygyProbeLimit|Syzygy50MoveRule`,
 `position`, `go` (`depth`, `nodes`, `movetime`, `wtime`/`btime`/`winc`/`binc`/`movestogo`,
 `infinite`, `perft`), `stop`, `quit`. An optional network can be installed with
-`setoption name EvalFile value engine/nets/net-64.bin` (or `net-64-residual.bin`, a scale-270 residual
-network); without one the hand-written evaluation is used.
+`setoption name EvalFile value engine/nets/net-64.bin` (or the strongest `net-512-residual.bin`, a
+width-512 residual network, or the older width-64 `net-64-residual.bin`); without one the
+hand-written evaluation is used.
 
 `Threads` sets the number of Lazy SMP search workers (default 1, max 64). Workers share the
 `Hash` table and stop flag, so `Hash` memory is not multiplied; the main worker reports `info` and

@@ -2,9 +2,9 @@
 
 ## Hypothesis
 
-The current best evaluation is the scale-270 residual `CRES` network (width 64) in
-`engine/nets/net-64-residual.bin`, measuring about 2980 on Stockfish 19's limited `UCI_Elo`
-scale. It was trained on about 82 million self-play positions with the target
+At the start of this experiment the best evaluation was the scale-270 residual `CRES`
+network (width 64) in `engine/nets/net-64-residual.bin`, measuring about 2980 on Stockfish
+19's limited `UCI_Elo` scale. It was trained on about 82 million self-play positions with the target
 `lambda * result + (1 - lambda) * sigmoid(score / scale)`: a sparse game result and this
 engine's own shallow search score.
 
@@ -366,3 +366,20 @@ smooth static evaluation.
    self-play corpus and Stockfish static evaluation can both be weak in tactical positions
    and extreme material imbalances. If needed, add a small blended result term or sample
    balanced positions more heavily in the full run.
+
+
+## Result (17 December 2026)
+
+Static Stockfish 19 evaluation labels were generated for the full 81.6M-position corpus and
+used to train residual width 64, 128, 256 and 512 networks (`--target distill --lambda 0
+--mode residual --alpha 1.0 --scale 400 --epochs 30`, cosine schedule, seed 1). Held-out
+Stockfish-eval Brier loss fell from 0.007616 (hand) and 0.006535 (old `net-64-residual.bin`)
+to 0.002772 (width 64), 0.002367 (width 128), 0.001975 (width 256) and 0.001641 (width 512).
+In 2 s + 0.02 s SPRTs each wider net beat the previous width: width 128 vs 64 **+63.9 ± 18.8**
+Elos, width 256 vs 128 **+46.2 ± 15.6**, width 512 vs 256 **+27.7 ± 12.2** (H1 accepted at
+704, 832 and 1344 games). The width-512 net is `engine/nets/net-512-residual.bin`. On main
+`2c38d48` with this net, the 900-game 10 s + 0.1 s Stockfish 19 gauntlet measured **3232 ± 18**
+(54.3% against `UCI_Elo` 3190; `STRENGTH.md` has the table and faults). The older width-64
+scale sweep (s500 vs s400 −38.6 ± 15.7; s320 vs s400 −8.4 ± 13.6 at cap) left scale 400
+unchanged. Deeper depth-4 labels, pure or mixed, lost on both static and deep held-out
+targets and were not promoted.

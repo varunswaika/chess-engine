@@ -521,7 +521,7 @@ limited Stockfish's scale is compressed: the gain shows at 2700 and 2900, not at
 - Buckets in the transposition table.
 
 
-## Current rating (16 December 2026)
+## Previous rating (16 December 2026)
 
 Measured main `e47b456` with `engine/nets/net-64-residual.bin` (scale-270 residual CNN1, width
 64) installed via `EvalFile`, using `gauntlet.sh` and `rate.py`: Stockfish 19 limited to
@@ -540,3 +540,28 @@ Slope diagnostic: 0.88 ± 0.12 Elo per level (z vs 1 = −1.02, p = 0.308); 50% 
 2960 ± 42. The result is +92 ± 27 Elo over the 6 December `0e02ca7` baseline of 2888 ± 20,
 measured at different gauntlet levels. Fast screening SPRTs (2–3 s) estimated about 3045, so
 they overstated the gain at this time control; this 900-game gauntlet is the current rating.
+
+
+## Current rating (17 December 2026)
+
+Measured main `2c38d48` with `engine/nets/net-512-residual.bin` (width-512 residual CNN1
+distilled on 81.6M Stockfish 19 static-evaluation labels, header scale 400) installed via
+`EvalFile`, using `gauntlet.sh` and `rate.py`: Stockfish 19 limited to `UCI_Elo` 3000, 3100
+and 3190; 10 s + 0.1 s a game, one thread and 64 MB hash each, `8moves_v3.pgn` openings with
+colours swapped; 150 rounds per level (900 games); concurrency 8. Wall time 81.5 minutes.
+Six fault pairs (7 time forfeits: engine 1, Stockfish 6) occurred under heavy host load;
+excluding them gives 3230 ± 18 over 888 games. Ledger and PGNs are archived at
+`~/.cache/chess-engine/experiments/gauntlet-main-res512` (`ledger.jsonl`, `ledger-raw.jsonl`).
+
+| Stockfish `UCI_Elo` | Games | Result (this engine) | Score | Elo difference, 95% | Implied rating |
+| ------------------: | ----: | -------------------- | ----: | -------------------- | -------------: |
+|                3000 |   300 | +194 =87 −19         | 79.2% | +232 ± 35            |           3232 |
+|                3100 |   300 | +155 =111 −34        | 70.2% | +149 ± 33            |           3249 |
+|                3190 |   300 | +92 =142 −66         | 54.3% | +30 ± 28             |           3220 |
+|             Rating |   900 | +441 =340 −119       | 67.9% |                      |   **3232 ± 18** |
+
+The 54.3% score at `UCI_Elo` 3190 beats Stockfish 19's maximum limited setting by +30 ± 28
+Elo. Slope diagnostic: 1.07 ± 0.12 Elo per level (z vs 1 = +0.62, p = 0.538); 50% crossing
+3224 ± 30. That is +252 ± 25 Elo over the 16 December rating of 2980 ± 18, and the first
+rating above 3200 on this scale. Fast screening SPRTs (2 s) estimated roughly 3292 before
+this gauntlet, overstating the gain by about 60 Elo as before.

@@ -2,9 +2,10 @@
 
 A chess engine in Rust with alpha-beta search and UCI, and a browser board that runs it as WebAssembly.
 
-**About 2980** on Stockfish's strength-limited `UCI_Elo` scale, at 10 s + 0.1 s a game
-(2980 ± 18 at 95%, from 900 games with the example residual network). `STRENGTH.md` says how
-it was measured and what the number does and does not mean.
+**About 3232** on Stockfish's strength-limited `UCI_Elo` scale, at 10 s + 0.1 s a game
+(3232 ± 18 at 95%, from 900 games with the example width-512 residual network), scoring 54.3%
+against Stockfish 19's maximum setting `UCI_Elo` 3190. `STRENGTH.md` says how it was measured
+and what the number does and does not mean.
 
 ![The board page in the browser: a game against the engine at level 5 of 8](docs/screenshot.png)
 

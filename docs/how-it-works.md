@@ -160,11 +160,12 @@ flag fall is a draw only when the other side has a bare king or a single minor p
 is simpler than the full rule. PGN import reads the first game and
 only its main line. The engine levels are not
 calibrated to ratings. The engine has an optional opening book and Syzygy root tablebases, both
-off by default, and searches on one thread. The hand-written evaluation is the default; example
-NNUE networks load with `setoption name EvalFile` (`engine/nets/net-64.bin` and
-`engine/nets/net-64-residual.bin`). With the residual network the engine measured about 2980
-on Stockfish's strength-limited `UCI_Elo` scale in 10-second games (2980 ± 18; `STRENGTH.md`
-says what that does and does not mean).
+off by default, and searches on one thread by default (`Threads` 1–64 adds Lazy SMP). The
+hand-written evaluation is the default; example NNUE networks load with
+`setoption name EvalFile` (`engine/nets/net-64.bin`, `engine/nets/net-64-residual.bin` and
+the strongest `engine/nets/net-512-residual.bin`). With `net-512-residual.bin` the engine
+measured 3232 ± 18 on Stockfish's strength-limited `UCI_Elo` scale in 10-second games
+(`STRENGTH.md` says what that does and does not mean).
 
 ## The look
 
