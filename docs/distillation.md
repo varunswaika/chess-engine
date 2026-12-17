@@ -124,7 +124,11 @@ correlated with deeper `go nodes 1000` than static `eval` is.
 All existing modes work with the new target: `--mode replace` writes `CNN1`, and
 `--mode residual`/`--mode blend` write `CRES`. Widths 64, 128, 256 and 512 are supported by
 both `train.rs` and `nnue.rs` (the engine reads any width from 1 to 512 from the file
-header); wider files load in the engine by header width.
+header); wider files load in the engine by header width. The engine has compile-time fixed
+loops for widths 64, 128, 256 and 512 and runtime-dispatched AVX2 kernels for those widths
+with an exact scalar fallback, after Stockfish's NNUE SIMD layers
+(`src/nnue/layers/affine_transform.h`, `src/nnue/nnue_feature_transformer.h`) and
+`std::arch::is_x86_feature_detected!` runtime detection.
 
 ## Reproduction
 

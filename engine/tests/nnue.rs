@@ -190,8 +190,7 @@ fn output_scaling_matches_wide_arithmetic() {
             alpha_milli: 1000,
         };
         for _ in 0..20 {
-            let accumulator: Vec<i16> =
-                (0..2 * HIDDEN).map(|_| (random() % (QA as u64 + 1)) as i16).collect();
+            let accumulator: Vec<i16> = (0..2 * HIDDEN).map(|_| (random() % (QA as u64 + 1)) as i16).collect();
             let sum: i64 = [WHITE, BLACK]
                 .into_iter()
                 .flat_map(|side| {
@@ -243,8 +242,7 @@ fn each_supported_width_matches_wide_arithmetic_for_both_sides() {
                             .map(|(&a, &w)| (a as i32).clamp(0, QA) as i64 * w as i64)
                     })
                     .sum();
-                let wide = ((sum as i128 + network.output_bias as i128) * network.scale as i128
-                    / (QA * QB) as i128)
+                let wide = ((sum as i128 + network.output_bias as i128) * network.scale as i128 / (QA * QB) as i128)
                     .clamp(-(MATE_BOUND as i128 - 1), MATE_BOUND as i128 - 1) as i32;
                 assert_eq!(network.evaluate(&accumulator, side), wide, "hidden {hidden} side {side}");
             }

@@ -12,11 +12,18 @@
 //! A file stores its own hidden width, from 1 to `HIDDEN` units. `HIDDEN`
 //! is the largest supported width (512) and what `train` writes; 64-, 128-
 //! and 256-unit files from earlier builds have the same layout and still
-//! load. A plain
-//! network (`CNN1`) replaces the hand-written evaluation. Its layout,
-//! little-endian, is: magic `CNN1`, hidden width (i32), scale (i32),
+//! load. A plain network (`CNN1`) replaces the hand-written evaluation. Its
+//! layout, little-endian, is: magic `CNN1`, hidden width (i32), scale (i32),
 //! feature weights (`INPUTS * hidden` i16), feature bias (`hidden` i16),
 //! output weights (`2 * hidden` i16), output bias (i32).
+//!
+//! The common widths 64, 128, 256 and 512 have compile-time fixed loops and,
+//! on x86_64 with runtime AVX2 detection, AVX2 kernels with an exact scalar
+//! fallback. The integer dot products and accumulator updates are the same
+//! arithmetic in every path (after Stockfish's NNUE SIMD layers and runtime
+//! dispatch: `src/nnue/layers/affine_transform.h` and
+//! `src/nnue/nnue_feature_transformer.h` in
+//! <https://github.com/official-stockfish/Stockfish/tree/sf_19>).
 //!
 //! A hybrid network (`CRES`) adds two header words after the scale: a mode
 //! (0 replaces, 1 adds a residual correction to the hand-written
@@ -37,6 +44,10 @@
 //! The network is optional. Without one installed the engine uses the
 //! hand-written evaluation, and nothing here costs anything.
 
+#![allow(unsafe_code)] // runtime AVX2 kernels below have exact scalar fallbacks
+
+#[cfg(target_arch = "x86_64")]
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 
 use crate::bitboard::WHITE;
@@ -201,113 +212,279 @@ impl Network {
     }
 
     #[inline]
-    fn update_64(accumulator: &mut [i16], weights: &[i16], add: bool) {
-        let half: &mut [i16; 64] = (&mut accumulator[..64]).try_into().expect("accumulator width");
-        let weights: &[i16; 64] = (&weights[..64]).try_into().expect("weight width");
+    fn update_half<const H: usize>(accumulator: &mut [i16; H], weights: &[i16; H], add: bool) {
         if add {
-            for i in 0..64 {
-                half[i] = half[i].wrapping_add(weights[i]);
+            for i in 0..H {
+                accumulator[i] = accumulator[i].wrapping_add(weights[i]);
             }
         } else {
-            for i in 0..64 {
-                half[i] = half[i].wrapping_sub(weights[i]);
+            for i in 0..H {
+                accumulator[i] = accumulator[i].wrapping_sub(weights[i]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn has_avx2() -> bool {
+        static AVX2: LazyLock<bool> = LazyLock::new(|| is_x86_feature_detected!("avx2"));
+        *AVX2
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn update_pair_avx2<const H: usize>(
+        first: &mut [i16],
+        w0: &[i16],
+        second: &mut [i16],
+        w1: &[i16],
+        add: bool,
+    ) {
+        use std::arch::x86_64::*;
+        let first_ptr = first.as_mut_ptr();
+        let second_ptr = second.as_mut_ptr();
+        let w0_ptr = w0.as_ptr();
+        let w1_ptr = w1.as_ptr();
+        macro_rules! run {
+            ($op:ident) => {
+                for (ap, wp) in [(first_ptr, w0_ptr), (second_ptr, w1_ptr)] {
+                    let mut i = 0;
+                    while i < H {
+                        let a = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+                        let w = _mm256_loadu_si256(wp.add(i) as *const __m256i);
+                        _mm256_storeu_si256(ap.add(i) as *mut __m256i, $op(a, w));
+                        i += 16;
+                    }
+                }
+            };
+        }
+        if add {
+            run!(_mm256_add_epi16);
+        } else {
+            run!(_mm256_sub_epi16);
+        }
+    }
+
+    #[inline]
+    fn update_scalar_width<const H: usize>(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        sq: usize,
+        add: bool,
+    ) {
+        let (first, second) = accumulator.split_at_mut(H);
+        let second = &mut second[..H];
+        let f0 = feature(0, colour, piece, sq) * H;
+        let f1 = feature(1, colour, piece, sq) * H;
+        let first: &mut [i16; H] = first.try_into().expect("accumulator width");
+        let second: &mut [i16; H] = second.try_into().expect("accumulator width");
+        let w0: &[i16; H] = (&self.feature_weights[f0..f0 + H]).try_into().expect("weight width");
+        let w1: &[i16; H] = (&self.feature_weights[f1..f1 + H]).try_into().expect("weight width");
+        Self::update_half::<H>(first, w0, add);
+        Self::update_half::<H>(second, w1, add);
+    }
+
+    #[inline]
+    fn update_width<const H: usize>(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize, add: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if Self::has_avx2() {
+            let (first, second) = accumulator.split_at_mut(H);
+            let second = &mut second[..H];
+            let f0 = feature(0, colour, piece, sq) * H;
+            let f1 = feature(1, colour, piece, sq) * H;
+            let w0 = &self.feature_weights[f0..f0 + H];
+            let w1 = &self.feature_weights[f1..f1 + H];
+            // SAFETY: H is a multiple of 16, slices have H elements and AVX2
+            // was detected at runtime.
+            unsafe {
+                Self::update_pair_avx2::<H>(first, w0, second, w1, add);
+            }
+            return;
+        }
+        self.update_scalar_width::<H>(accumulator, colour, piece, sq, add);
+    }
+
+    fn update_generic(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize, add: bool) {
+        let hidden = self.hidden();
+        for perspective in 0..2 {
+            let at = feature(perspective, colour, piece, sq) * hidden;
+            let weights = &self.feature_weights[at..at + hidden];
+            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
+            if add {
+                for (a, w) in half.iter_mut().zip(weights) {
+                    *a = a.wrapping_add(*w);
+                }
+            } else {
+                for (a, w) in half.iter_mut().zip(weights) {
+                    *a = a.wrapping_sub(*w);
+                }
             }
         }
     }
 
     #[inline]
     pub fn add(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
-        let hidden = self.hidden();
-        if hidden == 64 {
-            for perspective in 0..2 {
-                let at = feature(perspective, colour, piece, sq) * 64;
-                Self::update_64(
-                    &mut accumulator[perspective * 64..(perspective + 1) * 64],
-                    &self.feature_weights[at..at + 64],
-                    true,
-                );
-            }
-            return;
-        }
-        for perspective in 0..2 {
-            let at = feature(perspective, colour, piece, sq) * hidden;
-            let weights = &self.feature_weights[at..at + hidden];
-            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
-            for (a, w) in half.iter_mut().zip(weights) {
-                *a = a.wrapping_add(*w);
-            }
+        match self.hidden() {
+            64 => self.update_width::<64>(accumulator, colour, piece, sq, true),
+            128 => self.update_width::<128>(accumulator, colour, piece, sq, true),
+            256 => self.update_width::<256>(accumulator, colour, piece, sq, true),
+            512 => self.update_width::<512>(accumulator, colour, piece, sq, true),
+            _ => self.update_generic(accumulator, colour, piece, sq, true),
         }
     }
 
     #[inline]
     pub fn remove(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
-        let hidden = self.hidden();
-        if hidden == 64 {
-            for perspective in 0..2 {
-                let at = feature(perspective, colour, piece, sq) * 64;
-                Self::update_64(
-                    &mut accumulator[perspective * 64..(perspective + 1) * 64],
-                    &self.feature_weights[at..at + 64],
-                    false,
-                );
-            }
-            return;
-        }
-        for perspective in 0..2 {
-            let at = feature(perspective, colour, piece, sq) * hidden;
-            let weights = &self.feature_weights[at..at + hidden];
-            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
-            for (a, w) in half.iter_mut().zip(weights) {
-                *a = a.wrapping_sub(*w);
-            }
+        match self.hidden() {
+            64 => self.update_width::<64>(accumulator, colour, piece, sq, false),
+            128 => self.update_width::<128>(accumulator, colour, piece, sq, false),
+            256 => self.update_width::<256>(accumulator, colour, piece, sq, false),
+            512 => self.update_width::<512>(accumulator, colour, piece, sq, false),
+            _ => self.update_generic(accumulator, colour, piece, sq, false),
         }
     }
 
     /// Dot product of one accumulator half with its output weights, fixed at
-    /// a compile-time width when the common width 64 is used.
+    /// compile-time width for the common widths. Widths up to 256 fit in an
+    /// i32 partial; 512 is accumulated in i64 to stay exact.
     #[inline]
-    fn dot<const H: usize>(values: &[i16], weights: &[i16]) -> i32 {
-        let values: &[i16; H] = values[..H].try_into().expect("output slice width");
-        let weights: &[i16; H] = weights[..H].try_into().expect("output slice width");
-        let mut sum = 0i32;
-        for i in 0..H {
-            sum += (values[i] as i32).clamp(0, QA) * weights[i] as i32;
+    fn dot_scalar<const H: usize>(values: &[i16; H], weights: &[i16; H]) -> i64 {
+        if H <= 256 {
+            let mut partial = 0i32;
+            for i in 0..H {
+                partial += (values[i] as i32).clamp(0, QA) * weights[i] as i32;
+            }
+            partial as i64
+        } else {
+            let mut total = 0i64;
+            for i in 0..H {
+                total += ((values[i] as i32).clamp(0, QA) * weights[i] as i32) as i64;
+            }
+            total
+        }
+    }
+
+    #[inline]
+    fn output_sum_scalar<const H: usize>(&self, accumulator: &[i16], side: usize) -> i64 {
+        let (first, second) = if side == WHITE {
+            (&accumulator[..H], &accumulator[H..2 * H])
+        } else {
+            (&accumulator[H..2 * H], &accumulator[..H])
+        };
+        let first: &[i16; H] = first.try_into().expect("accumulator width");
+        let second: &[i16; H] = second.try_into().expect("accumulator width");
+        let w0: &[i16; H] = (&self.output_weights[..H]).try_into().expect("output weight width");
+        let w1: &[i16; H] = (&self.output_weights[H..2 * H]).try_into().expect("output weight width");
+        Self::dot_scalar(first, w0) + Self::dot_scalar(second, w1)
+    }
+
+    fn output_sum_generic(&self, accumulator: &[i16], side: usize, hidden: usize) -> i64 {
+        let weights = &self.output_weights[..2 * hidden];
+        let mut sum = 0i64;
+        for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
+            let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
+            let mut partial = 0i64;
+            for (a, w) in half.iter().zip(weights) {
+                partial += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
+            }
+            sum += partial;
         }
         sum
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dot_avx2<const H: usize>(values: &[i16; H], weights: &[i16; H]) -> i64 {
+        use std::arch::x86_64::*;
+        debug_assert_eq!(H % 16, 0);
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA as i16);
+        let mut acc = _mm256_setzero_si256();
+        let values = values.as_ptr();
+        let weights = weights.as_ptr();
+        let mut i = 0;
+        while i < H {
+            let v = _mm256_loadu_si256(values.add(i) as *const __m256i);
+            let w = _mm256_loadu_si256(weights.add(i) as *const __m256i);
+            let clipped = _mm256_min_epi16(_mm256_max_epi16(v, zero), qa);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(clipped, w));
+            i += 16;
+        }
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut sum = 0i64;
+        for &lane in &lanes {
+            sum += lane as i64;
+        }
+        sum
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn evaluate_avx2<const H: usize>(&self, accumulator: &[i16], side: usize) -> i32 {
+        let (first, second) = if side == WHITE {
+            (&accumulator[..H], &accumulator[H..2 * H])
+        } else {
+            (&accumulator[H..2 * H], &accumulator[..H])
+        };
+        let first: &[i16; H] = first.try_into().expect("accumulator width");
+        let second: &[i16; H] = second.try_into().expect("accumulator width");
+        let w0: &[i16; H] = (&self.output_weights[..H]).try_into().expect("output weight width");
+        let w1: &[i16; H] = (&self.output_weights[H..2 * H]).try_into().expect("output weight width");
+        let sum = Self::dot_avx2(first, w0) + Self::dot_avx2(second, w1);
+        self.finish_score(sum)
+    }
+
+    /// Centipawns from the integer output sum before scaling, clamped to the
+    /// non-mate range.
+    #[inline]
+    fn finish_score(&self, sum: i64) -> i32 {
+        // The sum is at most 2 * 512 * 255 * 32767 (8.56e9), which fits i64.
+        // With an extreme i32 scale the product can exceed i64, but saturation
+        // occurs only far past the clamp bound and keeps the same sign.
+        let product = sum.saturating_add(self.output_bias as i64).saturating_mul(self.scale as i64);
+        let score = product / (QA * QB) as i64;
+        let bound = MATE_BOUND as i64 - 1;
+        score.clamp(-bound, bound) as i32
+    }
+
+    /// The scalar width-specialized or generic path, exposed for parity tests.
+    fn evaluate_scalar_width(&self, accumulator: &[i16], side: usize, hidden: usize) -> i32 {
+        let sum = match hidden {
+            64 => self.output_sum_scalar::<64>(accumulator, side),
+            128 => self.output_sum_scalar::<128>(accumulator, side),
+            256 => self.output_sum_scalar::<256>(accumulator, side),
+            512 => self.output_sum_scalar::<512>(accumulator, side),
+            _ => self.output_sum_generic(accumulator, side, hidden),
+        };
+        self.finish_score(sum)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn evaluate_avx2_dispatch(&self, accumulator: &[i16], side: usize, hidden: usize) -> Option<i32> {
+        if !Self::has_avx2() {
+            return None;
+        }
+        Some(match hidden {
+            64 => unsafe { self.evaluate_avx2::<64>(accumulator, side) },
+            128 => unsafe { self.evaluate_avx2::<128>(accumulator, side) },
+            256 => unsafe { self.evaluate_avx2::<256>(accumulator, side) },
+            512 => unsafe { self.evaluate_avx2::<512>(accumulator, side) },
+            _ => return None,
+        })
     }
 
     /// Centipawns for the side to move.
     #[inline]
     pub fn evaluate(&self, accumulator: &[i16], side: usize) -> i32 {
         let hidden = self.hidden();
-        let mut sum = 0i64;
-        if hidden == 64 {
-            let (first, second) = if side == WHITE {
-                (&accumulator[..64], &accumulator[64..128])
-            } else {
-                (&accumulator[64..128], &accumulator[..64])
-            };
-            let first = Self::dot::<64>(first, &self.output_weights[..64]);
-            let second = Self::dot::<64>(second, &self.output_weights[64..128]);
-            sum = first as i64 + second as i64;
-        } else {
-            let weights = &self.output_weights[..2 * hidden];
-            for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
-                let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
-                let mut partial = 0i64;
-                for (a, w) in half.iter().zip(weights) {
-                    partial += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
-                }
-                sum += partial;
-            }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(score) = self.evaluate_avx2_dispatch(accumulator, side, hidden) {
+            return score;
         }
-        // 64-bit is enough: the sum is at most 2 * 512 * 255 * 32767 and
-        // with an extreme i32 scale the product can exceed i64, but saturation
-        // occurs only past the clamp bound and keeps the same sign.
-        let product = sum.saturating_add(self.output_bias as i64).saturating_mul(self.scale as i64);
-        let score = product / (QA * QB) as i64;
-        let bound = MATE_BOUND as i64 - 1;
-        score.clamp(-bound, bound) as i32
+        self.evaluate_scalar_width(accumulator, side, hidden)
     }
 
     /// Combines the network's score with the hand-written score in
@@ -321,6 +498,161 @@ impl Network {
             (Mode::Residual, alpha) => (hand as i64 + (network as i64 * alpha as i64) / 1000) as i32,
             (Mode::Blend, alpha) => {
                 ((((1000 - alpha) as i64) * hand as i64 + alpha as i64 * network as i64) / 1000) as i32
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitboard::{BISHOP, BLACK, KING, KNIGHT, PAWN, QUEEN, ROOK, WHITE};
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn test_network(hidden: usize, seed: u64) -> Network {
+        let mut rng = seed;
+        let feature_weights =
+            (0..INPUTS * hidden).map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i16).collect();
+        let mut feature_bias = [0i16; HIDDEN];
+        for b in &mut feature_bias[..hidden] {
+            *b = next(&mut rng) as i16;
+        }
+        let mut output_weights = [0i16; 2 * HIDDEN];
+        for w in &mut output_weights[..2 * hidden] {
+            *w = next(&mut rng) as i16;
+        }
+        Network {
+            feature_weights,
+            feature_bias,
+            output_weights,
+            output_bias: -1_234_567,
+            scale: 270,
+            mode: Mode::Residual,
+            alpha_milli: 1000,
+        }
+    }
+
+    fn reference_combine(mode: Mode, alpha_milli: i32, network: i32, hand: i32) -> i32 {
+        let alpha = alpha_milli as i128;
+        let (network, hand) = (network as i128, hand as i128);
+        match mode {
+            Mode::Replace => network as i32,
+            Mode::Residual => (hand + network * alpha / 1000) as i32,
+            Mode::Blend => (((1000 - alpha) * hand + alpha * network) / 1000) as i32,
+        }
+    }
+
+    #[test]
+    fn width_paths_match_for_all_widths_sides_and_modes() {
+        for hidden in [64usize, 128, 256, 512] {
+            let mut net = test_network(hidden, 0x2545_f491_4f6c_dd1d ^ hidden as u64);
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            let accumulator: Vec<i16> = (0..2 * hidden).map(|_| next(&mut rng) as i16).collect();
+            for side in [WHITE, BLACK] {
+                let generic = net.finish_score(net.output_sum_generic(&accumulator, side, hidden));
+                let scalar = net.evaluate_scalar_width(&accumulator, side, hidden);
+                let dispatched = net.evaluate(&accumulator, side);
+                assert_eq!(generic, scalar, "generic vs scalar H={hidden} side={side}");
+                assert_eq!(dispatched, scalar, "dispatched vs scalar H={hidden} side={side}");
+                #[cfg(target_arch = "x86_64")]
+                if Network::has_avx2() {
+                    let simd = net.evaluate_avx2_dispatch(&accumulator, side, hidden).expect("AVX2 width");
+                    assert_eq!(simd, scalar, "AVX2 vs scalar H={hidden} side={side}");
+                }
+                for (mode, alpha_milli) in
+                    [(Mode::Replace, 1000), (Mode::Residual, 1000), (Mode::Residual, 600), (Mode::Blend, 500)]
+                {
+                    net.mode = mode;
+                    net.alpha_milli = alpha_milli;
+                    let hand = (next(&mut rng) as i32) % 2000;
+                    let expected = reference_combine(mode, alpha_milli, scalar, hand);
+                    assert_eq!(net.combine(scalar, hand), expected, "combine scalar {mode:?} H={hidden}");
+                    assert_eq!(net.combine(dispatched, hand), expected, "combine dispatched {mode:?} H={hidden}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_weights_at_each_width_match_wide_reference() {
+        for hidden in [64usize, 128, 256, 512] {
+            let mut net = test_network(hidden, hidden as u64);
+            for w in &mut net.output_weights[..2 * hidden] {
+                *w = i16::MAX;
+            }
+            net.output_bias = i32::MAX;
+            net.scale = i32::MAX;
+            let accumulator = vec![QA as i16; 2 * hidden];
+            for side in [WHITE, BLACK] {
+                let mut sum = 0i128;
+                let weights = &net.output_weights[..2 * hidden];
+                for (i, perspective) in [side, side ^ 1].into_iter().enumerate() {
+                    let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
+                    let w = &weights[i * hidden..(i + 1) * hidden];
+                    sum += half.iter().zip(w).map(|(&a, &w)| (a as i32).clamp(0, QA) as i128 * w as i128).sum::<i128>();
+                }
+                let wide = ((sum + net.output_bias as i128) * net.scale as i128 / (QA * QB) as i128)
+                    .clamp(-(MATE_BOUND as i128 - 1), MATE_BOUND as i128 - 1) as i32;
+                assert_eq!(net.evaluate(&accumulator, side), wide, "extreme H={hidden} side={side}");
+                #[cfg(target_arch = "x86_64")]
+                if Network::has_avx2() {
+                    assert_eq!(net.evaluate_avx2_dispatch(&accumulator, side, hidden), Some(wide));
+                }
+            }
+        }
+    }
+
+    fn naive_update(net: &Network, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize, add: bool) {
+        let hidden = net.hidden();
+        for perspective in 0..2 {
+            let at = feature(perspective, colour, piece, sq) * hidden;
+            let weights = &net.feature_weights[at..at + hidden];
+            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
+            for (a, w) in half.iter_mut().zip(weights) {
+                *a = if add { a.wrapping_add(*w) } else { a.wrapping_sub(*w) };
+            }
+        }
+    }
+
+    #[test]
+    fn accumulator_scalar_and_dispatched_paths_match_naive() {
+        for hidden in [64usize, 128, 256, 512] {
+            let net = test_network(hidden, 0xdead_beef_cafe_f00d ^ hidden as u64);
+            let mut rng = 0x0f0f_1234_5678_9abc_u64;
+            let base: Vec<i16> = (0..2 * hidden).map(|_| next(&mut rng) as i16).collect();
+            let mut expected = base.clone();
+            let mut scalar = base.clone();
+            let mut dispatched = base.clone();
+            let actions = [
+                (WHITE, PAWN, 12, true),
+                (BLACK, KNIGHT, 42, true),
+                (WHITE, QUEEN, 3, true),
+                (BLACK, BISHOP, 60, false),
+                (WHITE, ROOK, 7, false),
+                (BLACK, KING, 59, false),
+            ];
+            for &(colour, piece, sq, add) in &actions {
+                naive_update(&net, &mut expected, colour, piece, sq, add);
+                match hidden {
+                    64 => net.update_scalar_width::<64>(&mut scalar, colour, piece, sq, add),
+                    128 => net.update_scalar_width::<128>(&mut scalar, colour, piece, sq, add),
+                    256 => net.update_scalar_width::<256>(&mut scalar, colour, piece, sq, add),
+                    512 => net.update_scalar_width::<512>(&mut scalar, colour, piece, sq, add),
+                    _ => unreachable!(),
+                }
+                if add {
+                    net.add(&mut dispatched, colour, piece, sq);
+                } else {
+                    net.remove(&mut dispatched, colour, piece, sq);
+                }
+                assert_eq!(scalar, expected, "scalar accumulator H={hidden} add={add}");
+                assert_eq!(dispatched, expected, "dispatched accumulator H={hidden} add={add}");
             }
         }
     }
