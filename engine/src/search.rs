@@ -1535,6 +1535,81 @@ fn counter_move(index: usize, counters: &[[Move; 64]; 12]) -> Move {
     }
 }
 
+/// The node-constant parts of quiet move scoring.
+struct QuietScorer<'a> {
+    side: usize,
+    history: &'a [i16],
+    piece_history: &'a [i16],
+    pawn_history: &'a [i16],
+    pawn_base: usize,
+    continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
+    continuation_bases: [Option<usize>; CONTINUATION_PLIES],
+}
+
+impl<'a> QuietScorer<'a> {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn new(
+        pos: &Position,
+        ply: usize,
+        history: &'a [i16],
+        piece_history: &'a [i16],
+        pawn_history: &'a [i16],
+        pawn_key: u64,
+        continuation: &'a [Vec<i16>; CONTINUATION_PLIES],
+        played: &[usize; MAX_PLY],
+    ) -> QuietScorer<'a> {
+        let mut continuation_bases = [None; CONTINUATION_PLIES];
+        // Plies 1, 2, 4, 6, stopping at the root or a null move.
+        if ply >= 1 && played[ply - 1] != NO_COUNTER {
+            continuation_bases[0] = Some(played[ply - 1] * PIECE_TO);
+            if ply >= 2 && played[ply - 2] != NO_COUNTER {
+                continuation_bases[1] = Some(played[ply - 2] * PIECE_TO);
+                if ply >= 4 && played[ply - 3] != NO_COUNTER && played[ply - 4] != NO_COUNTER {
+                    continuation_bases[2] = Some(played[ply - 4] * PIECE_TO);
+                    if ply >= 6 && played[ply - 5] != NO_COUNTER && played[ply - 6] != NO_COUNTER {
+                        continuation_bases[3] = Some(played[ply - 6] * PIECE_TO);
+                    }
+                }
+            }
+        }
+        QuietScorer {
+            side: pos.side,
+            history,
+            piece_history,
+            pawn_history,
+            pawn_base: (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO,
+            continuation,
+            continuation_bases,
+        }
+    }
+
+    /// History, piece-to, pawn-structure and continuation history together.
+    #[inline]
+    fn score(&self, pos: &Position, m: Move) -> i32 {
+        let side = self.side;
+        let piece = pos.board[m.from()] as usize;
+        let to = m.to();
+        let piece_to = (side * 6 + piece) * 64 + to;
+        let mut score = 2 * self.history[(side * 64 + m.from()) * 64 + to] as i32
+            + self.piece_history[piece_to] as i32
+            + 2 * self.pawn_history[self.pawn_base + piece_to] as i32;
+        if let Some(base) = self.continuation_bases[0] {
+            score += 2 * self.continuation[0][base + piece_to] as i32;
+            if let Some(base) = self.continuation_bases[1] {
+                score += self.continuation[1][base + piece_to] as i32;
+                if let Some(base) = self.continuation_bases[2] {
+                    score += self.continuation[2][base + piece_to] as i32;
+                    if let Some(base) = self.continuation_bases[3] {
+                        score += self.continuation[3][base + piece_to] as i32;
+                    }
+                }
+            }
+        }
+        score
+    }
+}
+
 /// History, piece-to, pawn-structure and continuation history together: the
 /// order of quiet moves.
 #[inline]
@@ -1550,28 +1625,7 @@ fn quiet_score(
     continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
 ) -> i32 {
-    let side = pos.side;
-    let piece = pos.board[m.from()] as usize;
-    let to = m.to();
-    let piece_to = (side * 6 + piece) * 64 + to;
-    let pawn_slot = (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + piece_to;
-    let mut score = 2 * history[Searcher::history_index(side, m)] as i32
-        + piece_history[piece_to] as i32
-        + 2 * pawn_history[pawn_slot] as i32;
-    // Plies 1, 2, 4, 6, stopping at the root or a null move.
-    if ply >= 1 && played[ply - 1] != NO_COUNTER {
-        score += 2 * continuation[0][played[ply - 1] * PIECE_TO + piece_to] as i32;
-        if ply >= 2 && played[ply - 2] != NO_COUNTER {
-            score += continuation[1][played[ply - 2] * PIECE_TO + piece_to] as i32;
-            if ply >= 4 && played[ply - 3] != NO_COUNTER && played[ply - 4] != NO_COUNTER {
-                score += continuation[2][played[ply - 4] * PIECE_TO + piece_to] as i32;
-                if ply >= 6 && played[ply - 5] != NO_COUNTER && played[ply - 6] != NO_COUNTER {
-                    score += continuation[3][played[ply - 6] * PIECE_TO + piece_to] as i32;
-                }
-            }
-        }
-    }
-    score
+    QuietScorer::new(pos, ply, history, piece_history, pawn_history, pawn_key, continuation, played).score(pos, m)
 }
 
 /// The continuation slots at plies `CONTINUATION_BACKS`; a null move or the
@@ -1622,17 +1676,23 @@ fn score_moves(
     played: &[usize; MAX_PLY],
     root_best: Move,
 ) {
+    let quiet = QuietScorer::new(pos, ply, history, piece_history, pawn_history, pawn_key, continuation, played);
     for (i, &m) in list.as_slice().iter().enumerate() {
         scores[i] = if ply == 0 && m == root_best {
             TT_MOVE_SCORE + 1
         } else if m == tt_move {
             TT_MOVE_SCORE
         } else if !m.is_quiet() {
+            let kind = m.kind();
+            let from = m.from();
+            let to = m.to();
+            let piece = pos.board[from] as usize;
+            let target = pos.board[to] as usize;
             // An en passant victim is not on the target square.
-            let captured = if m.kind() == Move::EN_PASSANT { PAWN } else { pos.board[m.to()] as usize };
+            let captured = if kind == Move::EN_PASSANT { PAWN } else { target };
             let victim = if captured == EMPTY as usize { 0 } else { captured as i32 + 1 };
-            let gain = victim * 8 - pos.board[m.from()] as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
-            let history = capture_history[Searcher::capture_history_index(pos.side, pos, m)] as i32;
+            let gain = victim * 8 - piece as i32 + if m.promotion() == Some(QUEEN) { 64 } else { 0 };
+            let history = capture_history[((pos.side * 6 + piece) * 64 + to) * 6 + target % 6] as i32;
             let score = gain * 1024 + history / 16;
             if !pos.see_at_least(m, 0) {
                 score - CAPTURE_SCORE
@@ -1646,7 +1706,7 @@ fn score_moves(
         } else if m == counter {
             KILLER_SCORE - 1
         } else {
-            quiet_score(pos, m, ply, history, piece_history, pawn_history, pawn_key, continuation, played)
+            quiet.score(pos, m)
         };
     }
 }
