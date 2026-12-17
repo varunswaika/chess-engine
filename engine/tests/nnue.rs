@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use chess::bitboard::{BLACK, KING, KNIGHT, PAWN, QUEEN, WHITE};
-use chess::nnue::{install, Mode, Network, HIDDEN, INPUTS, QA};
+use chess::nnue::{install, Mode, Network, HIDDEN, INPUTS, QA, QB};
 use chess::notation::find_move;
 use chess::position::Position;
 use chess::search::MATE_BOUND;
@@ -168,6 +168,44 @@ fn extreme_network_weights_do_not_overflow() {
     assert_eq!(network.evaluate(&saturated, WHITE), MATE_BOUND - 1);
     let negative = Network { scale: i32::MIN, ..network };
     assert_eq!(negative.evaluate(&saturated, WHITE), -(MATE_BOUND - 1));
+}
+
+#[test]
+fn output_scaling_matches_wide_arithmetic() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for scale in [1, 270, -270, 100_000, i32::MAX, i32::MIN] {
+        let net = Network {
+            feature_weights: vec![0; INPUTS * HIDDEN],
+            feature_bias: [0; HIDDEN],
+            output_weights: [i16::MAX; 2 * HIDDEN],
+            output_bias: -12345678,
+            scale,
+            mode: Mode::Replace,
+            alpha_milli: 1000,
+        };
+        for _ in 0..20 {
+            let accumulator: Vec<i16> =
+                (0..2 * HIDDEN).map(|_| (random() % (QA as u64 + 1)) as i16).collect();
+            let sum: i64 = [WHITE, BLACK]
+                .into_iter()
+                .flat_map(|side| {
+                    accumulator[side * HIDDEN..(side + 1) * HIDDEN]
+                        .iter()
+                        .zip(net.output_weights[side * HIDDEN..(side + 1) * HIDDEN].iter())
+                        .map(|(&a, &w)| (a as i32).clamp(0, QA) as i64 * w as i64)
+                })
+                .sum();
+            let wide = ((sum as i128 + net.output_bias as i128) * scale as i128 / (QA * QB) as i128)
+                .clamp(-(MATE_BOUND as i128 - 1), MATE_BOUND as i128 - 1) as i32;
+            assert_eq!(net.evaluate(&accumulator, WHITE), wide, "scale {scale}");
+        }
+    }
 }
 
 #[test]

@@ -237,8 +237,13 @@ impl Network {
                 sum += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
             }
         }
-        let score = (sum as i128 + self.output_bias as i128) * self.scale as i128 / (QA * QB) as i128;
-        let bound = MATE_BOUND as i128 - 1;
+        // 64-bit is enough: the sum is at most 2 * 256 * 255 * 32767 and
+        // with any i32 scale the product stays inside i64 (saturation only
+        // matters for impossible wider networks, where the result still
+        // clamps to the same bound).
+        let product = sum.saturating_add(self.output_bias as i64).saturating_mul(self.scale as i64);
+        let score = product / (QA * QB) as i64;
+        let bound = MATE_BOUND as i64 - 1;
         score.clamp(-bound, bound) as i32
     }
 
