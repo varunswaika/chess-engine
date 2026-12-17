@@ -106,6 +106,9 @@ pub struct Searcher {
     counters: [[Move; 64]; 12],
     /// Piece and target of the move played at each ply, for `counters`.
     played: [usize; MAX_PLY],
+    /// Full move played at each ply, for rewarding a prior move that caused
+    /// a fail low.
+    played_move: [Move; MAX_PLY],
     /// Continuation history: how often a quiet (piece, target) move caused a
     /// cutoff after a given (piece, target) move one, two, four and six plies back.
     continuation: [Vec<i16>; CONTINUATION_PLIES],
@@ -226,6 +229,7 @@ impl Searcher {
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
+            played_move: [Move::NONE; MAX_PLY],
             continuation: std::array::from_fn(|_| vec![0; PIECE_TO * PIECE_TO]),
             evals: [NO_EVAL; MAX_PLY],
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
@@ -319,6 +323,7 @@ impl Searcher {
         self.root_move_nodes = 0;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.played = [NO_COUNTER; MAX_PLY];
+        self.played_move = [Move::NONE; MAX_PLY];
         self.evals.fill(NO_EVAL);
         self.history.iter_mut().for_each(|h| *h /= 2);
         self.piece_history.iter_mut().for_each(|h| *h /= 2);
@@ -734,6 +739,7 @@ impl Searcher {
                 let reduction = 3 + depth / 4 + ((static_eval - beta) / 200).min(3);
                 pos.make_null();
                 self.played[ply] = NO_COUNTER;
+                self.played_move[ply] = Move::NONE;
                 let score = -self.negamax(pos, depth - 1 - reduction, -beta, -beta + 1, ply + 1, false, !cut_node);
                 pos.unmake_null();
                 if self.aborted {
@@ -901,6 +907,7 @@ impl Searcher {
             };
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
+            self.played_move[ply] = m;
             let gives_check = pos.in_check();
             let mut score;
             if searched == 0 {
@@ -956,10 +963,6 @@ impl Searcher {
                         self.pv_len[ply] = length + 1;
                     }
                     if alpha >= beta {
-                        if quiet {
-                            self.reward_quiet(pos, m, depth, ply, &quiets[..quiet_count]);
-                        }
-                        self.reward_capture(pos, (!quiet).then_some(m), depth, &captures[..capture_count]);
                         break;
                     }
                 }
@@ -975,6 +978,24 @@ impl Searcher {
             }
         }
 
+        // Update move-ordering histories at every node whose best move beat
+        // alpha, not only on beta cutoffs (Stockfish update_all_stats), and
+        // reward the move that caused a fail low when no move did.
+        if best > original_alpha && best_move != Move::NONE {
+            let cutoff = best >= beta;
+            if best_move.is_quiet() {
+                if cutoff {
+                    self.reward_quiet(pos, best_move, depth, ply, &quiets[..quiet_count]);
+                } else {
+                    self.update_quiet_histories(pos, best_move, depth, ply, &quiets[..quiet_count]);
+                }
+                self.reward_capture(pos, None, depth, &captures[..capture_count]);
+            } else {
+                self.reward_capture(pos, Some(best_move), depth, &captures[..capture_count]);
+            }
+        } else if excluded == Move::NONE && !root {
+            self.reward_prior_fail_low(pos, depth, ply);
+        }
         if best_move == Move::NONE && excluded != Move::NONE {
             best = alpha;
         }
@@ -1262,6 +1283,7 @@ impl Searcher {
             let moved = pos.board[m.from()] as usize;
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
+            self.played_move[ply] = m;
             let score = -self.quiesce(pos, -beta, -alpha, ply + 1);
             pos.unmake(m);
             if self.aborted {
@@ -1316,7 +1338,6 @@ impl Searcher {
     /// A quiet move caused a cutoff: remember it, and mark down the quiet
     /// moves that were tried before it and did not.
     fn reward_quiet(&mut self, pos: &Position, m: Move, depth: i32, ply: usize, failed: &[Move]) {
-        let side = pos.side;
         if self.killers[ply][0] != m {
             self.killers[ply][1] = self.killers[ply][0];
             self.killers[ply][0] = m;
@@ -1324,6 +1345,12 @@ impl Searcher {
         if let Some(index) = ply.checked_sub(1).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER) {
             self.counters[index / 64][index % 64] = m;
         }
+        self.update_quiet_histories(pos, m, depth, ply, failed);
+    }
+
+    /// Reward the best quiet move and penalise the other quiet moves tried.
+    fn update_quiet_histories(&mut self, pos: &Position, m: Move, depth: i32, ply: usize, failed: &[Move]) {
+        let side = pos.side;
         let bonus = Self::history_bonus(depth);
         let pawn_key = Self::pawn_key(pos);
         let update = |this: &mut Self, m: Move, bonus: i32| {
@@ -1340,7 +1367,40 @@ impl Searcher {
         };
         update(self, m, bonus);
         for &other in failed {
-            update(self, other, -bonus);
+            if other != m {
+                update(self, other, -bonus);
+            }
+        }
+    }
+
+    /// A node failed to raise alpha: the quiet move played to reach it was
+    /// probably good, so reward its histories as Stockfish does.
+    fn reward_prior_fail_low(&mut self, pos: &Position, depth: i32, ply: usize) {
+        if depth < 4 || ply == 0 || pos.last_move_was_capture() {
+            return;
+        }
+        let index = self.played[ply - 1];
+        if index == NO_COUNTER {
+            return;
+        }
+        let m = self.played_move[ply - 1];
+        if m == Move::NONE {
+            return;
+        }
+        let side = index / (6 * 64);
+        let piece = (index / 64) % 6;
+        let to = index % 64;
+        let bonus = (Self::history_bonus(depth) / 2).max(1);
+        let pawn_key = Self::pawn_key(pos);
+        gravity16(&mut self.history[Self::history_index(side, m)], bonus);
+        gravity16(&mut self.piece_history[Self::piece_history_index(side, piece, to)], bonus);
+        let pawn_slot = (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + index;
+        gravity16(&mut self.pawn_history[pawn_slot], bonus);
+        let slots = continuation_slots_of(&self.played, ply - 1, index);
+        for (table, slot) in self.continuation.iter_mut().zip(slots) {
+            if let Some(slot) = slot {
+                gravity16(&mut table[slot], bonus);
+            }
         }
     }
 
@@ -1354,6 +1414,9 @@ impl Searcher {
             gravity16(&mut self.capture_history[index], bonus);
         }
         for &other in failed {
+            if Some(other) == best {
+                continue;
+            }
             let index = Self::capture_history_index(side, pos, other);
             gravity16(&mut self.capture_history[index], -bonus);
         }
@@ -1676,6 +1739,28 @@ mod tests {
         assert_eq!(h, HISTORY_MAX as i16);
         gravity16(&mut h, -HISTORY_MAX * 4);
         assert_eq!(h, -(HISTORY_MAX as i16));
+    }
+
+    #[test]
+    fn fail_low_rewards_the_prior_quiet_move_but_not_a_capture() {
+        let mut pos = Position::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1").unwrap();
+        let m = find_move(&pos, "e2e4").unwrap();
+        pos.make(m);
+        let mut searcher = Searcher::new(1);
+        searcher.played[0] = WHITE * 6 * 64 + PAWN * 64 + m.to();
+        searcher.played_move[0] = m;
+        searcher.reward_prior_fail_low(&pos, 6, 1);
+        assert!(searcher.history[Searcher::history_index(WHITE, m)] > 0);
+        assert!(searcher.piece_history[Searcher::piece_history_index(WHITE, PAWN, m.to())] > 0);
+
+        let mut cap_pos = Position::from_fen("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1").unwrap();
+        let capture = find_move(&cap_pos, "e4d5").unwrap();
+        cap_pos.make(capture);
+        let mut searcher = Searcher::new(1);
+        searcher.played[0] = WHITE * 6 * 64 + PAWN * 64 + capture.to();
+        searcher.played_move[0] = capture;
+        searcher.reward_prior_fail_low(&cap_pos, 6, 1);
+        assert_eq!(searcher.history[Searcher::history_index(WHITE, capture)], 0);
     }
 
     #[test]

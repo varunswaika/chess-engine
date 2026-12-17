@@ -548,6 +548,11 @@ impl Position {
         self.stack.len()
     }
 
+    /// True when the last move played captured a piece (including en passant).
+    pub fn last_move_was_capture(&self) -> bool {
+        self.stack.last().is_some_and(|undo| undo.captured != EMPTY)
+    }
+
     #[inline]
     pub fn occupied(&self) -> u64 {
         self.colours[WHITE] | self.colours[BLACK]
