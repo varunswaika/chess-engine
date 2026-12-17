@@ -64,6 +64,70 @@ pub const FEATURES: usize = 35;
 
 const TYPICAL_MOBILITY: [i32; 5] = [0, 4, 6, 7, 13];
 
+const FILES: [u64; 8] = {
+    let mut files = [0u64; 8];
+    let mut f = 0;
+    while f < 8 {
+        files[f] = FILE_A << f;
+        f += 1;
+    }
+    files
+};
+
+const WHITE_AHEAD: [u64; 8] = {
+    let mut ranks = [0u64; 8];
+    let mut r = 0;
+    while r < 8 {
+        ranks[r] = if r == 7 { 0 } else { !0u64 << ((r + 1) * 8) };
+        r += 1;
+    }
+    ranks
+};
+
+const BLACK_AHEAD: [u64; 8] = {
+    let mut ranks = [0u64; 8];
+    let mut r = 0;
+    while r < 8 {
+        ranks[r] = if r == 0 { 0 } else { (1u64 << (r * 8)) - 1 };
+        r += 1;
+    }
+    ranks
+};
+
+const BESIDE_SQUARES: [u64; 64] = {
+    let mut table = [0u64; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        let b = 1u64 << sq;
+        table[sq] = ((b & !FILE_A) >> 1) | ((b & !FILE_H) << 1);
+        sq += 1;
+    }
+    table
+};
+
+const KING_DISTANCE: [u8; 64 * 64] = {
+    let mut table = [0u8; 64 * 64];
+    let mut a = 0;
+    while a < 64 {
+        let mut b = 0;
+        while b < 64 {
+            let (fa, fb) = (a & 7, b & 7);
+            let file = if fa > fb { fa - fb } else { fb - fa };
+            let (ra, rb) = (a >> 3, b >> 3);
+            let rank = if ra > rb { ra - rb } else { rb - ra };
+            table[a * 64 + b] = if file > rank { file as u8 } else { rank as u8 };
+            b += 1;
+        }
+        a += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn king_distance(a: usize, b: usize) -> i32 {
+    KING_DISTANCE[(a << 6) | b] as i32
+}
+
 fn pawn_attack_set(colour: usize, pawns: u64) -> u64 {
     if colour == WHITE {
         (pawns & !FILE_A) << 7 | (pawns & !FILE_H) << 9
@@ -82,7 +146,6 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     let our_pawns = pos.pieces[PAWN] & ours;
     let their_pawns = pos.pieces[PAWN] & pos.colours[them];
 
-    let distance = |a: usize, b: usize| ((a & 7).abs_diff(b & 7)).max((a / 8).abs_diff(b / 8)) as i32;
     let (our_king, enemy_king) = (pos.king_square(us), pos.king_square(them));
     let our_pawn_attacks = pawn_attack_set(us, our_pawns);
     let their_pawn_attacks = pawn_attack_set(them, their_pawns);
@@ -98,10 +161,10 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     let heavy = (pos.pieces[ROOK] | pos.pieces[QUEEN]) & pos.colours[them];
 
     for sq in bits(our_pawns) {
-        let file = FILE_A << (sq & 7);
+        let file = FILES[sq & 7];
         let beside = (file & !FILE_A) >> 1 | (file & !FILE_H) << 1;
-        let rank = sq / 8;
-        let ahead = if us == WHITE { (!0u64 << 8) << (rank * 8) } else { (1u64 << (rank * 8)) - 1 };
+        let rank = sq >> 3;
+        let ahead = if us == WHITE { WHITE_AHEAD[rank] } else { BLACK_AHEAD[rank] };
         let defended = pawn_attacks(them, sq) & our_pawns;
         if our_pawns & file & ahead != 0 {
             add(DOUBLED_PAWN, 1);
@@ -109,7 +172,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
             let progress = if us == WHITE { rank } else { 7 - rank };
             add(PASSED_PAWN + progress.min(6), 1);
             let stop = if us == WHITE { sq + 8 } else { sq - 8 };
-            add(PASSED_KING, distance(enemy_king, stop) - distance(our_king, stop));
+            add(PASSED_KING, king_distance(enemy_king, stop) - king_distance(our_king, stop));
             if defended != 0 {
                 add(PASSED_PROTECTED, 1);
             }
@@ -119,8 +182,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         }
         // A pawn is connected when another pawn defends it or stands beside
         // it on the same rank.
-        let same_rank_beside = ((bit(sq) & !FILE_A) >> 1) | ((bit(sq) & !FILE_H) << 1);
-        if defended != 0 || our_pawns & same_rank_beside != 0 {
+        if defended != 0 || our_pawns & BESIDE_SQUARES[sq] != 0 {
             let progress = if us == WHITE { rank.saturating_sub(1) } else { 6usize.saturating_sub(rank) };
             add(CONNECTED_PAWN + progress.min(5), 1);
         }
@@ -130,32 +192,31 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     }
     let seventh = if us == WHITE { 6 } else { 1 };
     for sq in bits(pos.pieces[ROOK] & ours) {
-        let file = FILE_A << (sq & 7);
+        let file = FILES[sq & 7];
         if our_pawns & file == 0 {
             add(if their_pawns & file == 0 { ROOK_OPEN_FILE } else { ROOK_HALF_OPEN_FILE }, 1);
         }
-        if sq / 8 == seventh {
+        if sq >> 3 == seventh {
             add(ROOK_SEVENTH, 1);
         }
     }
 
     // King safety: the pawns in front of our king and the files open
     // towards it; attacks on the enemy king are counted with mobility below.
-    let king = pos.king_square(us);
+    let king = our_king;
     let ring = king_attacks(king) | bit(king);
-    let (front, ahead) = if us == WHITE {
-        (ring << 8, (!0u64 << 8).checked_shl(king as u32 / 8 * 8).unwrap_or(0))
-    } else {
-        (ring >> 8, (1u64 << (king / 8 * 8)) - 1)
-    };
+    let king_rank = king >> 3;
+    let (front, ahead) =
+        if us == WHITE { (ring << 8, WHITE_AHEAD[king_rank]) } else { (ring >> 8, BLACK_AHEAD[king_rank]) };
     add(KING_SHIELD, (our_pawns & (ring | front) & ahead).count_ones() as i32);
-    for file in (king & 7).saturating_sub(1)..=((king & 7) + 1).min(7) {
-        if our_pawns & (FILE_A << file) == 0 {
+    let first_file = (king & 7).saturating_sub(1);
+    let last_file = ((king & 7) + 1).min(7);
+    for file in first_file..=last_file {
+        if our_pawns & FILES[file] == 0 {
             add(KING_OPEN_FILE, 1);
         }
     }
-    let their_king = pos.king_square(them);
-    let their_ring = king_attacks(their_king) | bit(their_king);
+    let their_ring = king_attacks(enemy_king) | bit(enemy_king);
 
     // Mobility: squares each piece can go to that are not held by our own
     // pawns or king and not covered by an enemy pawn.
@@ -405,7 +466,6 @@ pub fn evaluate(pos: &Position) -> i32 {
     }
     hand_eval(pos)
 }
-
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
