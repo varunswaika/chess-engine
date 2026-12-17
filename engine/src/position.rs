@@ -546,6 +546,11 @@ impl Position {
     #[inline]
     pub fn network_eval(&self) -> Option<i32> {
         let network = network()?;
+        self.network_eval_with(network)
+    }
+
+    #[inline]
+    pub(crate) fn network_eval_with(&self, network: &crate::nnue::Network) -> Option<i32> {
         let stride = 2 * network.hidden();
         let top = self.accumulators.len().checked_sub(stride)?;
         Some(network.evaluate(&self.accumulators[top..], self.side))
@@ -582,7 +587,10 @@ impl Position {
     pub fn has_repetition(&self) -> bool {
         let n = self.stack.len();
         let limit = (self.halfmove as usize).min(n);
-        (2..=limit).step_by(2).any(|i| self.stack[n - i].hash == self.hash)
+        if limit < 2 {
+            return false;
+        }
+        self.stack[n - limit..].iter().rev().skip(1).step_by(2).any(|undo| undo.hash == self.hash)
     }
 
     /// Number of moves played since the position was set up.

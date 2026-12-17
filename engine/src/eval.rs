@@ -88,6 +88,18 @@ const FILES: [u64; 8] = {
     files
 };
 
+const KING_FILES: [u8; 8] = {
+    let mut masks = [0u8; 8];
+    let mut file = 0usize;
+    while file < 8 {
+        let low = file.saturating_sub(1);
+        let high = if file < 7 { file + 1 } else { 7 };
+        masks[file] = (((1u16 << (high - low + 1)) - 1) as u8) << low;
+        file += 1;
+    }
+    masks
+};
+
 const WHITE_AHEAD: [u64; 8] = {
     let mut ranks = [0u64; 8];
     let mut r = 0;
@@ -232,30 +244,34 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
         add(BISHOP_PAIR, 1);
     }
     let seventh = if us == WHITE { 6 } else { 1 };
-    let mut open_files = 0;
-    let mut half_open_files = 0;
-    let mut seventh_rooks = 0;
-    for sq in bits(pos.pieces[ROOK] & ours) {
-        let file = FILES[sq & 7];
-        if our_pawns & file == 0 {
-            if their_pawns & file == 0 {
-                open_files += 1;
-            } else {
-                half_open_files += 1;
+    let rooks = pos.pieces[ROOK] & ours;
+    if rooks != 0 {
+        let enemy_files = (fold_down(their_pawns) & RANK_1) as usize;
+        let mut open_files = 0;
+        let mut half_open_files = 0;
+        let mut seventh_rooks = 0;
+        for sq in bits(rooks) {
+            let file_bit = 1usize << (sq & 7);
+            if files & file_bit == 0 {
+                if enemy_files & file_bit == 0 {
+                    open_files += 1;
+                } else {
+                    half_open_files += 1;
+                }
+            }
+            if sq >> 3 == seventh {
+                seventh_rooks += 1;
             }
         }
-        if sq >> 3 == seventh {
-            seventh_rooks += 1;
+        if open_files != 0 {
+            add(ROOK_OPEN_FILE, open_files);
         }
-    }
-    if open_files != 0 {
-        add(ROOK_OPEN_FILE, open_files);
-    }
-    if half_open_files != 0 {
-        add(ROOK_HALF_OPEN_FILE, half_open_files);
-    }
-    if seventh_rooks != 0 {
-        add(ROOK_SEVENTH, seventh_rooks);
+        if half_open_files != 0 {
+            add(ROOK_HALF_OPEN_FILE, half_open_files);
+        }
+        if seventh_rooks != 0 {
+            add(ROOK_SEVENTH, seventh_rooks);
+        }
     }
 
     // King safety: the pawns in front of our king and the files open
@@ -266,14 +282,7 @@ pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     let (front, ahead) =
         if us == WHITE { (ring << 8, WHITE_AHEAD[king_rank]) } else { (ring >> 8, BLACK_AHEAD[king_rank]) };
     add(KING_SHIELD, (our_pawns & (ring | front) & ahead).count_ones() as i32);
-    let first_file = (king & 7).saturating_sub(1);
-    let last_file = ((king & 7) + 1).min(7);
-    let mut king_open_files = 0;
-    for &file in &FILES[first_file..=last_file] {
-        if our_pawns & file == 0 {
-            king_open_files += 1;
-        }
-    }
+    let king_open_files = (KING_FILES[king & 7] & !(files as u8)).count_ones() as i32;
     if king_open_files != 0 {
         add(KING_OPEN_FILE, king_open_files);
     }
@@ -483,13 +492,17 @@ fn hand_eval_impl(pos: &Position) -> i32 {
     }
     let phase = pos.phase.clamp(0, MAX_PHASE);
     let mut score = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
-    if pos.pieces[PAWN] == 0 && score.abs() >= 300 {
+    let pawns = pos.pieces[PAWN];
+    if pawns == 0 && score.abs() >= 300 {
         let winner = if score > 0 { WHITE } else { BLACK };
         if has_mating_material(pos, winner) {
             score += if winner == WHITE { mop_up(pos, winner) } else { -mop_up(pos, winner) };
         }
     }
-    score = score * scale_factor(pos) / 100;
+    let unit_scale = pawns != 0 && (pos.pieces[KNIGHT] | pos.pieces[QUEEN]) != 0 && pos.halfmove < 80;
+    if !unit_scale {
+        score = score * scale_factor(pos) / 100;
+    }
     if pos.side == WHITE {
         score
     } else {
@@ -534,8 +547,10 @@ pub fn evaluate(pos: &Position) -> i32 {
     if pos.insufficient_material() {
         return 0;
     }
-    if let Some(network_score) = pos.network_eval() {
-        let network = crate::nnue::network().expect("a network score needs an installed network");
+    let Some(network) = crate::nnue::network() else {
+        return hand_eval(pos);
+    };
+    if let Some(network_score) = pos.network_eval_with(network) {
         if network.mode == crate::nnue::Mode::Replace {
             return network_score;
         }
