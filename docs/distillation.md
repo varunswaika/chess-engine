@@ -122,8 +122,9 @@ correlated with deeper `go nodes 1000` than static `eval` is.
   predicted score is `logit * scale` (equivalent to the engine's combined score in cp).
 
 All existing modes work with the new target: `--mode replace` writes `CNN1`, and
-`--mode residual`/`--mode blend` write `CRES`. Widths 64, 128 and 256 are unchanged in
-`nnue.rs`; wider files load in the engine by header width.
+`--mode residual`/`--mode blend` write `CRES`. Widths 64, 128, 256 and 512 are supported by
+both `train.rs` and `nnue.rs` (the engine reads any width from 1 to 512 from the file
+header); wider files load in the engine by header width.
 
 ## Reproduction
 

@@ -110,7 +110,7 @@ fn incremental_accumulator_matches_fresh_sums_through_special_moves() {
 
 #[test]
 fn networks_round_trip_at_each_width() {
-    for (hidden, seed) in [(64usize, 1u64), (HIDDEN, 2u64)] {
+    for (hidden, seed) in [(64usize, 1u64), (128, 3u64), (256, 4u64), (HIDDEN, 2u64)] {
         let network = random_network(hidden, seed);
         let bytes = network.to_bytes();
         let expected = 12 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
@@ -209,41 +209,45 @@ fn output_scaling_matches_wide_arithmetic() {
 }
 
 #[test]
-fn width_64_fast_path_matches_wide_arithmetic_for_both_sides() {
-    let hidden = 64usize;
-    let network = Network {
-        feature_weights: vec![0; INPUTS * hidden],
-        feature_bias: [0; HIDDEN],
-        output_weights: [i16::MAX; 2 * HIDDEN],
-        output_bias: -12345678,
-        scale: 270,
-        mode: Mode::Replace,
-        alpha_milli: 1000,
-    };
-    let mut seed = 0x0f0f_1234_5678_9abcu64;
-    let mut random = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    for _ in 0..40 {
-        let accumulator: Vec<i16> = (0..2 * hidden).map(|_| (random() % (QA as u64 + 1)) as i16).collect();
-        for side in [WHITE, BLACK] {
-            let sum: i64 = [side, side ^ 1]
-                .into_iter()
-                .zip([&network.output_weights[..hidden], &network.output_weights[hidden..2 * hidden]])
-                .flat_map(|(perspective, weights)| {
-                    accumulator[perspective * hidden..(perspective + 1) * hidden]
-                        .iter()
-                        .zip(weights.iter())
-                        .map(|(&a, &w)| (a as i32).clamp(0, QA) as i64 * w as i64)
-                })
-                .sum();
-            let wide = ((sum as i128 + network.output_bias as i128) * network.scale as i128
-                / (QA * QB) as i128)
-                .clamp(-(MATE_BOUND as i128 - 1), MATE_BOUND as i128 - 1) as i32;
-            assert_eq!(network.evaluate(&accumulator, side), wide, "side {side}");
+fn each_supported_width_matches_wide_arithmetic_for_both_sides() {
+    for hidden in [64usize, 128, 256, 512] {
+        let network = Network {
+            feature_weights: vec![0; INPUTS * hidden],
+            feature_bias: [0; HIDDEN],
+            output_weights: [i16::MAX; 2 * HIDDEN],
+            output_bias: -12345678,
+            scale: 270,
+            mode: Mode::Replace,
+            alpha_milli: 1000,
+        };
+        let mut seed = 0x0f0f_1234_5678_9abc_u64 ^ hidden as u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut accumulator = vec![0i16; 2 * hidden];
+        for _ in 0..40 {
+            for x in &mut accumulator {
+                *x = (random() % (2 * QA as u64 + 1)) as i16 - QA as i16;
+            }
+            for side in [WHITE, BLACK] {
+                let sum: i64 = [side, side ^ 1]
+                    .into_iter()
+                    .zip([&network.output_weights[..hidden], &network.output_weights[hidden..2 * hidden]])
+                    .flat_map(|(perspective, weights)| {
+                        accumulator[perspective * hidden..(perspective + 1) * hidden]
+                            .iter()
+                            .zip(weights.iter())
+                            .map(|(&a, &w)| (a as i32).clamp(0, QA) as i64 * w as i64)
+                    })
+                    .sum();
+                let wide = ((sum as i128 + network.output_bias as i128) * network.scale as i128
+                    / (QA * QB) as i128)
+                    .clamp(-(MATE_BOUND as i128 - 1), MATE_BOUND as i128 - 1) as i32;
+                assert_eq!(network.evaluate(&accumulator, side), wide, "hidden {hidden} side {side}");
+            }
         }
     }
 }

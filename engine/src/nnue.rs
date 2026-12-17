@@ -10,8 +10,9 @@
 //! layer is scaled by `QA`, the output layer by `QB`.
 //!
 //! A file stores its own hidden width, from 1 to `HIDDEN` units. `HIDDEN`
-//! is the largest supported width and what `train` writes; 64-unit files
-//! from earlier builds have the same layout and still load. A plain
+//! is the largest supported width (512) and what `train` writes; 64-, 128-
+//! and 256-unit files from earlier builds have the same layout and still
+//! load. A plain
 //! network (`CNN1`) replaces the hand-written evaluation. Its layout,
 //! little-endian, is: magic `CNN1`, hidden width (i32), scale (i32),
 //! feature weights (`INPUTS * hidden` i16), feature bias (`hidden` i16),
@@ -43,7 +44,7 @@ use crate::search::MATE_BOUND;
 
 pub const INPUTS: usize = 768;
 /// Largest supported hidden width, and the width `train` writes.
-pub const HIDDEN: usize = 256;
+pub const HIDDEN: usize = 512;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 const MAGIC: &[u8; 4] = b"CNN1";
@@ -293,17 +294,16 @@ impl Network {
             let weights = &self.output_weights[..2 * hidden];
             for (perspective, weights) in [side, side ^ 1].into_iter().zip(weights.chunks_exact(hidden)) {
                 let half = &accumulator[perspective * hidden..(perspective + 1) * hidden];
-                let mut partial = 0i32;
+                let mut partial = 0i64;
                 for (a, w) in half.iter().zip(weights) {
-                    partial += (*a as i32).clamp(0, QA) * *w as i32;
+                    partial += ((*a as i32).clamp(0, QA) * *w as i32) as i64;
                 }
-                sum += partial as i64;
+                sum += partial;
             }
         }
-        // 64-bit is enough: the sum is at most 2 * 256 * 255 * 32767 and
-        // with any i32 scale the product stays inside i64 (saturation only
-        // matters for impossible wider networks, where the result still
-        // clamps to the same bound).
+        // 64-bit is enough: the sum is at most 2 * 512 * 255 * 32767 and
+        // with an extreme i32 scale the product can exceed i64, but saturation
+        // occurs only past the clamp bound and keeps the same sign.
         let product = sum.saturating_add(self.output_bias as i64).saturating_mul(self.scale as i64);
         let score = product / (QA * QB) as i64;
         let bound = MATE_BOUND as i64 - 1;

@@ -38,7 +38,7 @@
 //! Weights train in f32 with Adam (beta1 0.9, beta2 0.999), cosine
 //! learning-rate decay, and clipping of the first layer to the range that
 //! fits the quantised accumulator. The quantised file uses the header layout
-//! of `nnue.rs`. `--hidden` supports 64, 128 and 256; inference must read
+//! of `nnue.rs`. `--hidden` supports 64, 128, 256 and 512; inference must read
 //! the width from the header.
 //!
 //! Positions are packed into 32 bytes. Feature work is sparse: each side's
@@ -76,7 +76,7 @@ use chess::nnue::{Mode, Network, HIDDEN, INPUTS, QA, QB};
 use chess::position::Position;
 
 const MAX_PIECES: usize = 32;
-const MAX_CHUNKS: usize = 256 / 8;
+const MAX_CHUNKS: usize = 512 / 8;
 const MAGIC: &[u8; 4] = b"CNN1";
 const HYBRID_MAGIC: &[u8; 4] = b"CRES";
 /// First-layer weights and bias stay inside this range so `32 * 1.98 * QA`
@@ -832,6 +832,7 @@ fn compute_chunk(
         64 => compute_chunk_for::<64>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
         128 => compute_chunk_for::<128>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
         256 => compute_chunk_for::<256>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
+        512 => compute_chunk_for::<512>(use_avx2, w, samples, order, hand_logits, net_scale, start, end, grad),
         _ => unreachable!("hidden width is checked by main"),
     }
 }
@@ -949,6 +950,7 @@ fn eval_loss(
         64 => eval_for::<64>(use_avx2, w, samples, indices, hand_logits, net_scale),
         128 => eval_for::<128>(use_avx2, w, samples, indices, hand_logits, net_scale),
         256 => eval_for::<256>(use_avx2, w, samples, indices, hand_logits, net_scale),
+        512 => eval_for::<512>(use_avx2, w, samples, indices, hand_logits, net_scale),
         _ => unreachable!(),
     };
     total / indices.len() as f64
@@ -1081,8 +1083,8 @@ fn main() {
         std::process::exit(2);
     };
     let hidden: usize = value("--hidden").and_then(|v| v.parse().ok()).unwrap_or(64);
-    if !matches!(hidden, 64 | 128 | 256) {
-        eprintln!("--hidden must be 64, 128 or 256");
+    if !matches!(hidden, 64 | 128 | 256 | 512) {
+        eprintln!("--hidden must be 64, 128, 256 or 512");
         std::process::exit(2);
     }
     let epochs: usize = value("--epochs").and_then(|v| v.parse().ok()).unwrap_or(30);
@@ -1555,7 +1557,7 @@ mod tests {
         let samples: Vec<Sample> = lines.iter().map(|l| parse_line(l, 0.5, 400.0).unwrap()).collect();
         let indices = [0u32, 1];
         let hand_cases = [(vec![], 1.0f32), (vec![0.25, -0.1], 0.75)];
-        for hidden in [64, 128, 256] {
+        for hidden in [64, 128, 256, 512] {
             let params = INPUTS * hidden + hidden + 2 * hidden + 1;
             let mut rng = Rng::new(0x1234_5678_9abc_def1);
             let mut w = AlignedF32::zeros(params);
@@ -1603,6 +1605,7 @@ mod tests {
                     64 => check!(64),
                     128 => check!(128),
                     256 => check!(256),
+                    512 => check!(512),
                     _ => unreachable!(),
                 }
             }
@@ -1611,7 +1614,7 @@ mod tests {
 
     #[test]
     fn quantise_has_dynamic_header_and_size() {
-        for hidden in [64, 128, 256] {
+        for hidden in [64, 128, 256, 512] {
             let params = INPUTS * hidden + hidden + 2 * hidden + 1;
             let bytes = quantise(&vec![0.0; params], hidden, 400, Mode::Replace, 1000);
             let expected = 12 + 2 * (INPUTS * hidden + hidden + 2 * hidden) + 4;
@@ -1619,10 +1622,9 @@ mod tests {
             assert_eq!(&bytes[..4], b"CNN1");
             assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), hidden as i32);
             assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 400);
-            if hidden == 64 {
-                let net = Network::from_bytes(&bytes).expect("engine reads hidden 64");
-                assert_eq!(net.feature_weights.len(), INPUTS * 64);
-            }
+            let net = Network::from_bytes(&bytes).expect("engine reads the quantised width");
+            assert_eq!(net.hidden(), hidden);
+            assert_eq!(net.feature_weights.len(), INPUTS * hidden);
         }
     }
 
@@ -1647,68 +1649,69 @@ mod tests {
 
     #[test]
     fn quantised_inference_matches_training_prediction() {
-        let hidden = 64usize;
         let fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
         let sample = parse_line(format!("{fen};60;1.0").as_bytes(), 0.5, 400.0).unwrap();
         let hand = hand_eval(&Position::from_fen(fen).unwrap());
-        let params = INPUTS * hidden + hidden + 2 * hidden + 1;
-        let mut rng = Rng::new(0x2545_f491_4f6c_dd1d);
-        let mut w = AlignedF32::zeros(params);
-        for x in w.as_mut_slice() {
-            *x = rng.uniform() * 0.2;
-        }
-        let bias_at = INPUTS * hidden;
-        let out_at = bias_at + hidden;
-        let out_bias_at = out_at + 2 * hidden;
         let mut features = [[0u16; MAX_PIECES]; 2];
         let n = active_features(&sample, &mut features);
-        let mut out = w[out_bias_at];
-        for p in 0..2 {
-            let mut layer = [0f32; 64];
-            layer.copy_from_slice(&w[bias_at..bias_at + hidden]);
-            for &f in &features[p][..n] {
-                let row = &w[f as usize * hidden..(f as usize + 1) * hidden];
+        let scale = 400;
+        for hidden in [64usize, 512] {
+            let params = INPUTS * hidden + hidden + 2 * hidden + 1;
+            let mut rng = Rng::new(0x2545_f491_4f6c_dd1d);
+            let mut w = AlignedF32::zeros(params);
+            for x in w.as_mut_slice() {
+                *x = rng.uniform() * 0.2;
+            }
+            let bias_at = INPUTS * hidden;
+            let out_at = bias_at + hidden;
+            let out_bias_at = out_at + 2 * hidden;
+            let mut out = w[out_bias_at];
+            for p in 0..2 {
+                let mut layer = [0f32; HIDDEN];
+                layer[..hidden].copy_from_slice(&w[bias_at..bias_at + hidden]);
+                for &f in &features[p][..n] {
+                    let row = &w[f as usize * hidden..(f as usize + 1) * hidden];
+                    for h in 0..hidden {
+                        layer[h] += row[h];
+                    }
+                }
+                let output = &w[out_at + p * hidden..out_at + (p + 1) * hidden];
                 for h in 0..hidden {
-                    layer[h] += row[h];
+                    out += layer[h].clamp(0.0, 1.0) * output[h];
                 }
             }
-            let output = &w[out_at + p * hidden..out_at + (p + 1) * hidden];
-            for h in 0..hidden {
-                out += layer[h].clamp(0.0, 1.0) * output[h];
-            }
-        }
 
-        let scale = 400;
-        for (mode, alpha_milli) in
-            [(Mode::Replace, 1000), (Mode::Residual, 1000), (Mode::Residual, 600), (Mode::Blend, 500)]
-        {
-            let bytes = quantise(w.as_slice(), hidden, scale, mode, alpha_milli);
-            let net = Network::from_bytes(&bytes).unwrap();
-            let mut accumulator = net.empty();
-            let mut occupied = sample.occupied;
-            let mut i = 0usize;
-            while occupied != 0 {
-                let sq = occupied.trailing_zeros() as usize;
-                occupied &= occupied - 1;
-                let code = (sample.pieces[i / 2] >> (4 * (i % 2))) & 15;
-                net.add(&mut accumulator, (code / 6) as usize, (code % 6) as usize, sq);
-                i += 1;
+            for (mode, alpha_milli) in
+                [(Mode::Replace, 1000), (Mode::Residual, 1000), (Mode::Residual, 600), (Mode::Blend, 500)]
+            {
+                let bytes = quantise(w.as_slice(), hidden, scale, mode, alpha_milli);
+                let net = Network::from_bytes(&bytes).unwrap();
+                let mut accumulator = net.empty();
+                let mut occupied = sample.occupied;
+                let mut i = 0usize;
+                while occupied != 0 {
+                    let sq = occupied.trailing_zeros() as usize;
+                    occupied &= occupied - 1;
+                    let code = (sample.pieces[i / 2] >> (4 * (i % 2))) & 15;
+                    net.add(&mut accumulator, (code / 6) as usize, (code % 6) as usize, sq);
+                    i += 1;
+                }
+                let net_cp = net.evaluate(&accumulator, sample.side as usize);
+                let engine_cp = net.combine(net_cp, hand);
+                let alpha = alpha_milli as f32 / 1000.0;
+                let trainer_logit = match mode {
+                    Mode::Replace => out,
+                    Mode::Residual => hand as f32 / scale as f32 + alpha * out,
+                    Mode::Blend => alpha * out + (1.0 - alpha) * hand as f32 / scale as f32,
+                };
+                let trainer_p = sigmoid(trainer_logit);
+                let engine_p = sigmoid(engine_cp as f32 / scale as f32);
+                let cp_diff = (trainer_logit * scale as f32 - engine_cp as f32).abs();
+                assert!(
+                    (trainer_p - engine_p).abs() < 0.02 && cp_diff < 30.0,
+                    "H={hidden} {mode:?} alpha {alpha_milli}: trainer {trainer_p:.5} engine {engine_p:.5}, cp gap {cp_diff:.2}"
+                );
             }
-            let net_cp = net.evaluate(&accumulator, sample.side as usize);
-            let engine_cp = net.combine(net_cp, hand);
-            let alpha = alpha_milli as f32 / 1000.0;
-            let trainer_logit = match mode {
-                Mode::Replace => out,
-                Mode::Residual => hand as f32 / scale as f32 + alpha * out,
-                Mode::Blend => alpha * out + (1.0 - alpha) * hand as f32 / scale as f32,
-            };
-            let trainer_p = sigmoid(trainer_logit);
-            let engine_p = sigmoid(engine_cp as f32 / scale as f32);
-            let cp_diff = (trainer_logit * scale as f32 - engine_cp as f32).abs();
-            assert!(
-                (trainer_p - engine_p).abs() < 0.02 && cp_diff < 30.0,
-                "{mode:?} alpha {alpha_milli}: trainer {trainer_p:.5} engine {engine_p:.5}, cp gap {cp_diff:.2}"
-            );
         }
     }
 

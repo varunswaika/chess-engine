@@ -125,7 +125,9 @@ workers start, so self-play moves and scores use it instead of the hand-written 
 `train --mode replace` (the default) writes a `CNN1` network that replaces the hand-written
 evaluation. `--mode residual --alpha F` writes a `CRES` network trained on the logit correction
 to the hand-written evaluation, and `--mode blend --alpha F` blends the two at inference;
-`--stride N` and `--max-positions N` bound a run. All load with `setoption name EvalFile`.
+`--hidden` supports 64, 128, 256 and 512 hidden units, the engine accepts any stored width
+from 1 to 512, and `--stride N` and `--max-positions N` bound a run. All load with
+`setoption name EvalFile`.
 
 ## Distillation
 
