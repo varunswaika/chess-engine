@@ -1409,15 +1409,23 @@ fn quiet_score(
 ) -> i32 {
     let side = pos.side;
     let piece = pos.board[m.from()] as usize;
-    let piece_to = (side * 6 + piece) * 64 + m.to();
-    let slots = continuation_slots_of(played, ply, piece_to);
+    let to = m.to();
+    let piece_to = (side * 6 + piece) * 64 + to;
+    let pawn_slot = (pawn_key >> (64 - PAWN_HISTORY_BITS)) as usize * PIECE_TO + piece_to;
     let mut score = 2 * history[Searcher::history_index(side, m)]
-        + piece_history[Searcher::piece_history_index(side, piece, m.to())]
-        + 2 * pawn_history[Searcher::pawn_history_index(pawn_key, pos, m)];
-    for (i, slot) in slots.iter().enumerate() {
-        if let Some(slot) = slot {
-            let weight = if i == 0 { 2 } else { 1 };
-            score += weight * continuation[i][*slot] as i32;
+        + piece_history[piece_to]
+        + 2 * pawn_history[pawn_slot];
+    // Plies 1, 2, 4, 6, stopping at the root or a null move.
+    if ply >= 1 && played[ply - 1] != NO_COUNTER {
+        score += 2 * continuation[0][played[ply - 1] * PIECE_TO + piece_to] as i32;
+        if ply >= 2 && played[ply - 2] != NO_COUNTER {
+            score += continuation[1][played[ply - 2] * PIECE_TO + piece_to] as i32;
+            if ply >= 4 && played[ply - 3] != NO_COUNTER && played[ply - 4] != NO_COUNTER {
+                score += continuation[2][played[ply - 4] * PIECE_TO + piece_to] as i32;
+                if ply >= 6 && played[ply - 5] != NO_COUNTER && played[ply - 6] != NO_COUNTER {
+                    score += continuation[3][played[ply - 6] * PIECE_TO + piece_to] as i32;
+                }
+            }
         }
     }
     score
@@ -1600,14 +1608,19 @@ fn score_from_tt(score: i32, ply: usize, halfmove: usize) -> i32 {
 /// Selection sort step: bring the best remaining move to position `i`.
 #[inline]
 fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
+    let len = moves.len();
     let mut best = i;
-    for j in i + 1..moves.len() {
-        if scores[j] > scores[best] {
-            best = j;
+    let mut best_score = scores[i];
+    for (offset, &score) in scores[i + 1..len].iter().enumerate() {
+        if score > best_score {
+            best = i + 1 + offset;
+            best_score = score;
         }
     }
-    moves.swap(i, best);
-    scores.swap(i, best);
+    if best != i {
+        moves.swap(i, best);
+        scores.swap(i, best);
+    }
     moves[i]
 }
 
@@ -1638,6 +1651,19 @@ mod tests {
             pos.make(m);
         }
         assert_eq!(Searcher::new(1).quiesce(&mut pos, -MATE, MATE, 1), 0);
+    }
+
+    #[test]
+    fn pick_next_moves_the_best_remaining_move_into_place() {
+        let moves = [Move::new(0, 1, 0), Move::new(0, 2, 0), Move::new(0, 3, 0)];
+        let mut list = moves;
+        let mut scores = [0i32; 256];
+        scores[0] = 5;
+        scores[1] = 9;
+        scores[2] = 9;
+        assert_eq!(pick_next(&mut list, &mut scores, 0), moves[1]);
+        assert_eq!(pick_next(&mut list, &mut scores, 1), moves[2]);
+        assert_eq!(pick_next(&mut list, &mut scores, 2), moves[0]);
     }
 
     #[test]
