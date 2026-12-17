@@ -49,6 +49,9 @@ const QS_DELTA_MARGIN: i32 = 200;
 /// No delta pruning in the late endgame, where material sacrifices can be
 /// about reaching a won endgame or a draw (Chess Programming Wiki).
 const QS_DELTA_MIN_PHASE: i32 = 4;
+/// Above this halfmove count, do not take a non-PV table cutoff: a stored
+/// score may rely on the fifty-move rule not being close (Stockfish 19).
+const TT_RULE50_LIMIT: u16 = 96;
 /// SEE pruning slack in quiescence, per phase unit, capped at 72 centipawns
 /// (Stockfish uses 74 to 95 for captures).
 const QS_SEE_SLACK_PER_PHASE: i32 = 3;
@@ -616,11 +619,12 @@ impl Searcher {
             tt_bound = entry.bound();
             tt_depth = entry.depth as i32;
             // Mate scores are stored relative to the node, not the root.
-            let score = score_from_tt(entry.score as i32, ply);
+            let score = score_from_tt(entry.score as i32, ply, pos.halfmove as usize);
             tt_value = score;
             tt_value_valid = true;
             if excluded == Move::NONE
                 && !pv_node
+                && pos.halfmove < TT_RULE50_LIMIT
                 && entry.depth as i32 >= depth
                 && (entry.bound() == EXACT
                     || (entry.bound() == LOWER && score >= beta)
@@ -1035,7 +1039,9 @@ impl Searcher {
         // A recent table result below the threshold says the probe will
         // not cut.
         if let Some(entry) = entry {
-            if entry.depth as i32 >= depth - 3 && score_from_tt(entry.score as i32, ply) < threshold {
+            if entry.depth as i32 >= depth - 3
+                && score_from_tt(entry.score as i32, ply, pos.halfmove as usize) < threshold
+            {
                 return None;
             }
         }
@@ -1130,7 +1136,7 @@ impl Searcher {
         let tt_move = entry.map_or(Move::NONE, |e| e.best);
         if let Some(entry) = entry {
             // Every entry was searched at least as deep as a quiescence node.
-            let score = score_from_tt(entry.score as i32, ply);
+            let score = score_from_tt(entry.score as i32, ply, pos.halfmove as usize);
             if !pv_node
                 && (entry.bound() == EXACT
                     || (entry.bound() == LOWER && score >= beta)
@@ -1155,7 +1161,7 @@ impl Searcher {
             stand_pat = self.corrected(raw_eval, self.correction_index(pos, pawn_key));
             best = stand_pat;
             if let Some(entry) = entry {
-                let score = score_from_tt(entry.score as i32, ply);
+                let score = score_from_tt(entry.score as i32, ply, pos.halfmove as usize);
                 if score.abs() < MATE_BOUND {
                     let fits = match entry.bound() {
                         LOWER => score > best,
@@ -1495,12 +1501,23 @@ fn score_to_tt(score: i32, ply: usize) -> i32 {
     }
 }
 
+/// Mate scores from the table, adjusted to the root and downgraded when they
+/// cannot be reached before the fifty-move draw.
 #[inline]
-fn score_from_tt(score: i32, ply: usize) -> i32 {
+fn score_from_tt(score: i32, ply: usize, halfmove: usize) -> i32 {
+    let remaining = 100 - halfmove.min(100) as i32;
     if score >= MATE_BOUND {
-        score - ply as i32
+        if MATE - score > remaining {
+            MATE_BOUND - 1
+        } else {
+            score - ply as i32
+        }
     } else if score <= -MATE_BOUND {
-        score + ply as i32
+        if MATE + score > remaining {
+            -MATE_BOUND + 1
+        } else {
+            score + ply as i32
+        }
     } else {
         score
     }
@@ -1772,14 +1789,27 @@ mod tests {
     #[test]
     fn mate_scores_round_trip_through_the_table() {
         assert_eq!(score_to_tt(MATE - 3, 2), MATE - 1);
-        assert_eq!(score_from_tt(MATE - 1, 2), MATE - 3);
+        assert_eq!(score_from_tt(MATE - 1, 2, 0), MATE - 3);
         assert_eq!(score_to_tt(-MATE + 5, 4), -MATE + 1);
-        assert_eq!(score_from_tt(-MATE + 1, 4), -MATE + 5);
+        assert_eq!(score_from_tt(-MATE + 1, 4, 0), -MATE + 5);
         for ply in 0..MAX_PLY {
             for score in [0, 300, -300, MATE_BOUND - 1, -MATE_BOUND + 1, MATE - 1, -MATE + 1] {
-                assert_eq!(score_from_tt(score_to_tt(score, ply), ply), score);
+                assert_eq!(score_from_tt(score_to_tt(score, ply), ply, 0), score);
             }
         }
+    }
+
+    #[test]
+    fn table_mate_scores_respect_the_fifty_move_counter() {
+        // Stored scores are relative to the node; 100 - halfmove plies remain.
+        assert_eq!(score_from_tt(MATE - 10, 3, 90), MATE - 13);
+        assert_eq!(score_from_tt(MATE - 11, 3, 90), MATE_BOUND - 1);
+        assert_eq!(score_from_tt(-MATE + 10, 3, 90), -MATE + 13);
+        assert_eq!(score_from_tt(-MATE + 11, 3, 90), -MATE_BOUND + 1);
+        assert_eq!(score_from_tt(MATE - 1, 5, 99), MATE - 6);
+        assert_eq!(score_from_tt(MATE - 2, 5, 99), MATE_BOUND - 1);
+        assert_eq!(score_from_tt(250, 5, 99), 250);
+        assert!(TT_RULE50_LIMIT < 100);
     }
 
     #[test]
