@@ -277,11 +277,14 @@ impl Network {
     /// centipawns, for the side to move.
     #[inline]
     pub fn combine(&self, network: i32, hand: i32) -> i32 {
-        let alpha = self.alpha_milli as i64;
-        match self.mode {
-            Mode::Replace => network,
-            Mode::Residual => (hand as i64 + (network as i64 * alpha) / 1000) as i32,
-            Mode::Blend => (((1000 - alpha) * hand as i64 + alpha * network as i64) / 1000) as i32,
+        match (self.mode, self.alpha_milli) {
+            (Mode::Replace, _) | (Mode::Residual, 0) | (Mode::Blend, 1000) => network,
+            (Mode::Residual, 1000) => (hand as i64 + network as i64) as i32,
+            (Mode::Blend, 0) => hand,
+            (Mode::Residual, alpha) => (hand as i64 + (network as i64 * alpha as i64) / 1000) as i32,
+            (Mode::Blend, alpha) => {
+                ((((1000 - alpha) as i64) * hand as i64 + alpha as i64 * network as i64) / 1000) as i32
+            }
         }
     }
 }
