@@ -104,8 +104,8 @@ pub struct Searcher {
     /// Piece and target of the move played at each ply, for `counters`.
     played: [usize; MAX_PLY],
     /// Continuation history: how often a quiet (piece, target) move caused a
-    /// cutoff after a given (piece, target) move one ply back, then two.
-    continuation: [Vec<i32>; 2],
+    /// cutoff after a given (piece, target) move one, two, four and six plies back.
+    continuation: [Vec<i16>; CONTINUATION_PLIES],
     /// Static evaluation at each ply; a check carries the last one forward.
     evals: [i32; MAX_PLY],
     pv: Vec<[Move; MAX_PLY]>,
@@ -146,6 +146,10 @@ const PIECE_TO: usize = 12 * 64;
 /// Pawn-structure history buckets: 4096 times (colour, piece, target).
 const PAWN_HISTORY_BITS: u32 = 12;
 const PAWN_HISTORY_SIZE: usize = 1 << PAWN_HISTORY_BITS;
+/// Plies back for continuation history: one, two, four and six, as in
+/// Stockfish 16.
+const CONTINUATION_BACKS: [usize; 4] = [1, 2, 4, 6];
+const CONTINUATION_PLIES: usize = 4;
 
 /// Stockfish 16's singular-extension depth guard: 4, or 3 once the last
 /// completed iteration passed depth 22, and 6 on a PV node whose table
@@ -215,7 +219,7 @@ impl Searcher {
             killers: [[Move::NONE; 2]; MAX_PLY],
             counters: [[Move::NONE; 64]; 12],
             played: [NO_COUNTER; MAX_PLY],
-            continuation: [vec![0; PIECE_TO * PIECE_TO], vec![0; PIECE_TO * PIECE_TO]],
+            continuation: std::array::from_fn(|_| vec![0; PIECE_TO * PIECE_TO]),
             evals: [NO_EVAL; MAX_PLY],
             pv: vec![[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
@@ -543,17 +547,13 @@ impl Searcher {
         ((side * 6 + piece) * 64 + m.to()) * 6 + victim
     }
 
-    /// The continuation history slots of a quiet move at this ply, one and
-    /// two plies after the moves that led here (`None` after a null move or
-    /// near the root).
+    /// The continuation history slots of a quiet move at this ply, one, two,
+    /// four and six plies after the moves that led here (`None` after a null
+    /// move or near the root).
     #[inline]
-    fn continuation_slots(&self, pos: &Position, m: Move, ply: usize) -> [Option<usize>; 2] {
+    fn continuation_slots(&self, pos: &Position, m: Move, ply: usize) -> [Option<usize>; CONTINUATION_PLIES] {
         let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
-        let previous = |back: usize| ply.checked_sub(back).map(|p| self.played[p]).filter(|&i| i != NO_COUNTER);
-        let one = previous(1);
-        // A null move one ply back breaks the link to the move before it.
-        let two = if one.is_some() { previous(2) } else { None };
-        [one, two].map(|i| i.map(|i| i * PIECE_TO + piece_to))
+        continuation_slots_of(&self.played, ply, piece_to)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1002,8 +1002,8 @@ impl Searcher {
         let mut reduction = self.reductions[depth.min(63) as usize * 64 + count.min(63) as usize];
         reduction -= pv_node as i32;
         reduction += !improving as i32;
-        // quiet_score weighs several history terms, each bounded by HISTORY_MAX.
-        reduction -= (quiet_history / (HISTORY_MAX * 3)).clamp(-2, 2);
+        // quiet_score weighs many history terms, each bounded by HISTORY_MAX.
+        reduction -= (quiet_history / (HISTORY_MAX * 4)).clamp(-2, 2);
         reduction -= killer as i32;
         reduction -= singular_quiet as i32;
         reduction += cut_node as i32;
@@ -1300,7 +1300,7 @@ impl Searcher {
             gravity(&mut this.pawn_history[Self::pawn_history_index(pawn_key, pos, m)], bonus);
             for (table, slot) in this.continuation.iter_mut().zip(slots) {
                 if let Some(slot) = slot {
-                    gravity(&mut table[slot], bonus);
+                    gravity16(&mut table[slot], bonus);
                 }
             }
         };
@@ -1368,26 +1368,48 @@ fn quiet_score(
     piece_history: &[i32],
     pawn_history: &[i32],
     pawn_key: u64,
-    continuation: &[Vec<i32>; 2],
+    continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
 ) -> i32 {
     let side = pos.side;
     let piece = pos.board[m.from()] as usize;
     let piece_to = (side * 6 + piece) * 64 + m.to();
-    let previous = |back: usize| ply.checked_sub(back).map(|p| played[p]).filter(|&i| i != NO_COUNTER);
-    let one = previous(1);
-    let two = if one.is_some() { previous(2) } else { None };
-    let slots = [one, two].map(|i| i.map(|i| i * PIECE_TO + piece_to));
+    let slots = continuation_slots_of(played, ply, piece_to);
     let mut score = 2 * history[Searcher::history_index(side, m)]
         + piece_history[Searcher::piece_history_index(side, piece, m.to())]
         + 2 * pawn_history[Searcher::pawn_history_index(pawn_key, pos, m)];
-    if let Some(slot) = slots[0] {
-        score += 2 * continuation[0][slot];
-    }
-    if let Some(slot) = slots[1] {
-        score += continuation[1][slot];
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(slot) = slot {
+            let weight = if i == 0 { 2 } else { 1 };
+            score += weight * continuation[i][*slot] as i32;
+        }
     }
     score
+}
+
+/// The continuation slots at plies `CONTINUATION_BACKS`; a null move or the
+/// root stops the chain.
+#[inline]
+fn continuation_slots_of(
+    played: &[usize; MAX_PLY],
+    ply: usize,
+    piece_to: usize,
+) -> [Option<usize>; CONTINUATION_PLIES] {
+    let mut valid_back = 0;
+    for back in 1..=CONTINUATION_BACKS[CONTINUATION_PLIES - 1] {
+        if back > ply || played[ply - back] == NO_COUNTER {
+            break;
+        }
+        valid_back = back;
+    }
+    let mut slots = [None; CONTINUATION_PLIES];
+    for (i, &back) in CONTINUATION_BACKS.iter().enumerate() {
+        if back > valid_back {
+            break;
+        }
+        slots[i] = Some(played[ply - back] * PIECE_TO + piece_to);
+    }
+    slots
 }
 
 /// Ordering: the table move (and the root best move first), then captures
@@ -1409,7 +1431,7 @@ fn score_moves(
     pawn_history: &[i32],
     pawn_key: u64,
     capture_history: &[i32],
-    continuation: &[Vec<i32>; 2],
+    continuation: &[Vec<i16>; CONTINUATION_PLIES],
     played: &[usize; MAX_PLY],
     root_best: Move,
 ) {
@@ -1446,9 +1468,19 @@ fn score_moves(
 /// The update shrinks as the value nears its limit, so scores stay bounded
 /// and recent results count most.
 #[inline]
-fn gravity(h: &mut i32, bonus: i32) {
+fn gravity_value(h: i32, bonus: i32) -> i32 {
     let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
-    *h = (*h + bonus - *h * bonus.abs() / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX);
+    (h + bonus - h * bonus.abs() / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX)
+}
+
+#[inline]
+fn gravity(h: &mut i32, bonus: i32) {
+    *h = gravity_value(*h, bonus);
+}
+
+#[inline]
+fn gravity16(h: &mut i16, bonus: i32) {
+    *h = gravity_value(*h as i32, bonus) as i16;
 }
 
 /// Mate scores are stored relative to the node, not the root.
@@ -1532,6 +1564,14 @@ mod tests {
         assert!(h < -HISTORY_MAX / 2);
         gravity(&mut h, HISTORY_MAX * 4);
         assert_eq!(h, HISTORY_MAX);
+        let mut small: i16 = 0;
+        for _ in 0..100 {
+            gravity16(&mut small, 2400);
+            assert!(small.abs() <= HISTORY_MAX as i16);
+        }
+        assert_eq!(small, HISTORY_MAX as i16);
+        gravity16(&mut small, -HISTORY_MAX * 4);
+        assert_eq!(small, -HISTORY_MAX as i16);
     }
 
     #[test]
@@ -1586,20 +1626,40 @@ mod tests {
     }
 
     #[test]
-    fn continuation_history_links_one_and_two_plies_back_but_not_across_null() {
+    fn continuation_history_links_six_plies_and_stops_at_null() {
         let mut searcher = Searcher::new(1);
         let pos = Position::start();
         let m = Move::new(12, 28, Move::DOUBLE_PUSH);
         let piece_to = (pos.side * 6 + PAWN) * 64 + m.to();
-        searcher.played[0] = 600;
-        searcher.played[1] = 500;
-        assert_eq!(
-            searcher.continuation_slots(&pos, m, 2),
-            [Some(500 * PIECE_TO + piece_to), Some(600 * PIECE_TO + piece_to)]
-        );
-        assert_eq!(searcher.continuation_slots(&pos, m, 1), [Some(600 * PIECE_TO + piece_to), None]);
-        searcher.played[1] = NO_COUNTER;
-        assert_eq!(searcher.continuation_slots(&pos, m, 2), [None, None]);
+        for back in 0..6 {
+            searcher.played[back] = 500 + back;
+        }
+        let slots = searcher.continuation_slots(&pos, m, 6);
+        for (i, back) in CONTINUATION_BACKS.iter().enumerate() {
+            assert_eq!(slots[i], Some((506 - *back) * PIECE_TO + piece_to));
+        }
+        assert_eq!(searcher.continuation_slots(&pos, m, 1)[0], Some(500 * PIECE_TO + piece_to));
+        assert!(searcher.continuation_slots(&pos, m, 1)[1..].iter().all(|s| s.is_none()));
+        searcher.played[2] = NO_COUNTER;
+        let slots = searcher.continuation_slots(&pos, m, 6);
+        assert!(slots[..2].iter().all(|s| s.is_some()));
+        assert!(slots[2..].iter().all(|s| s.is_none()));
+    }
+
+    #[test]
+    fn quiet_reward_updates_all_continuation_tables() {
+        let mut searcher = Searcher::new(1);
+        let pos = Position::start();
+        let m = Move::new(12, 28, Move::DOUBLE_PUSH);
+        for back in 0..6 {
+            searcher.played[back] = 100 + back;
+        }
+        let slots = searcher.continuation_slots(&pos, m, 6);
+        searcher.reward_quiet(&pos, m, 6, 6, &[]);
+        for (table, slot) in searcher.continuation.iter().zip(slots) {
+            let slot = slot.expect("a continuation slot");
+            assert!(table[slot] > 0);
+        }
     }
 
     #[test]
