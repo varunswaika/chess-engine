@@ -200,8 +200,34 @@ impl Network {
     }
 
     #[inline]
+    fn update_64(accumulator: &mut [i16], weights: &[i16], add: bool) {
+        let half: &mut [i16; 64] = (&mut accumulator[..64]).try_into().expect("accumulator width");
+        let weights: &[i16; 64] = (&weights[..64]).try_into().expect("weight width");
+        if add {
+            for i in 0..64 {
+                half[i] = half[i].wrapping_add(weights[i]);
+            }
+        } else {
+            for i in 0..64 {
+                half[i] = half[i].wrapping_sub(weights[i]);
+            }
+        }
+    }
+
+    #[inline]
     pub fn add(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
         let hidden = self.hidden();
+        if hidden == 64 {
+            for perspective in 0..2 {
+                let at = feature(perspective, colour, piece, sq) * 64;
+                Self::update_64(
+                    &mut accumulator[perspective * 64..(perspective + 1) * 64],
+                    &self.feature_weights[at..at + 64],
+                    true,
+                );
+            }
+            return;
+        }
         for perspective in 0..2 {
             let at = feature(perspective, colour, piece, sq) * hidden;
             let weights = &self.feature_weights[at..at + hidden];
@@ -215,6 +241,17 @@ impl Network {
     #[inline]
     pub fn remove(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
         let hidden = self.hidden();
+        if hidden == 64 {
+            for perspective in 0..2 {
+                let at = feature(perspective, colour, piece, sq) * 64;
+                Self::update_64(
+                    &mut accumulator[perspective * 64..(perspective + 1) * 64],
+                    &self.feature_weights[at..at + 64],
+                    false,
+                );
+            }
+            return;
+        }
         for perspective in 0..2 {
             let at = feature(perspective, colour, piece, sq) * hidden;
             let weights = &self.feature_weights[at..at + hidden];
