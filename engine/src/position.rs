@@ -466,12 +466,33 @@ impl Position {
             self.ep = NO_SQUARE;
         }
         self.halfmove = self.halfmove.saturating_add(1);
-        if captured != EMPTY {
-            self.remove(them, captured as usize, captured_sq);
-            self.halfmove = 0;
+        if captured == EMPTY && piece != PAWN && kind == Move::QUIET {
+            // A quiet move of a non-pawn piece: update board, hash, sums and
+            // accumulator in one pass.
+            let masks = bit(from) | bit(to);
+            self.pieces[piece] ^= masks;
+            self.colours[us] ^= masks;
+            self.board[from] = EMPTY;
+            self.board[to] = piece as u8;
+            self.hash ^= piece_key(us, piece, from) ^ piece_key(us, piece, to);
+            let (mg_from, eg_from) = piece_square(us, piece, from);
+            let (mg_to, eg_to) = piece_square(us, piece, to);
+            self.mg += mg_to - mg_from;
+            self.eg += eg_to - eg_from;
+            if !self.accumulators.is_empty() {
+                let network = network().expect("an accumulator needs an installed network");
+                let stride = 2 * network.hidden();
+                let top = self.accumulators.len() - stride;
+                network.swap(&mut self.accumulators[top..], us, piece, from, to);
+            }
+        } else {
+            if captured != EMPTY {
+                self.remove(them, captured as usize, captured_sq);
+                self.halfmove = 0;
+            }
+            self.remove(us, piece, from);
+            self.put(us, m.promotion().unwrap_or(piece), to);
         }
-        self.remove(us, piece, from);
-        self.put(us, m.promotion().unwrap_or(piece), to);
 
         if piece == PAWN {
             self.halfmove = 0;

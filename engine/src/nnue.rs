@@ -325,6 +325,115 @@ impl Network {
     }
 
     #[inline]
+    fn swap_scalar_width<const H: usize>(
+        &self,
+        accumulator: &mut [i16],
+        colour: usize,
+        piece: usize,
+        from: usize,
+        to: usize,
+    ) {
+        let (first, second) = accumulator.split_at_mut(H);
+        let second = &mut second[..H];
+        let f0a = feature(0, colour, piece, from) * H;
+        let f0b = feature(0, colour, piece, to) * H;
+        let f1a = feature(1, colour, piece, from) * H;
+        let f1b = feature(1, colour, piece, to) * H;
+        let first: &mut [i16; H] = first.try_into().expect("accumulator width");
+        let second: &mut [i16; H] = second.try_into().expect("accumulator width");
+        let wa: &[i16; H] = (&self.feature_weights[f0a..f0a + H]).try_into().expect("weight width");
+        let wb: &[i16; H] = (&self.feature_weights[f0b..f0b + H]).try_into().expect("weight width");
+        let wc: &[i16; H] = (&self.feature_weights[f1a..f1a + H]).try_into().expect("weight width");
+        let wd: &[i16; H] = (&self.feature_weights[f1b..f1b + H]).try_into().expect("weight width");
+        for i in 0..H {
+            first[i] = first[i].wrapping_sub(wa[i]).wrapping_add(wb[i]);
+            second[i] = second[i].wrapping_sub(wc[i]).wrapping_add(wd[i]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn swap_pair_avx2<const H: usize>(
+        first: &mut [i16],
+        from0: &[i16],
+        to0: &[i16],
+        second: &mut [i16],
+        from1: &[i16],
+        to1: &[i16],
+    ) {
+        use std::arch::x86_64::*;
+        let first_ptr = first.as_mut_ptr();
+        let second_ptr = second.as_mut_ptr();
+        let f0_ptr = from0.as_ptr();
+        let t0_ptr = to0.as_ptr();
+        let f1_ptr = from1.as_ptr();
+        let t1_ptr = to1.as_ptr();
+        macro_rules! run {
+            ($ap:expr, $fp:expr, $tp:expr) => {
+                let mut i = 0;
+                while i < H {
+                    let a = _mm256_loadu_si256($ap.add(i) as *const __m256i);
+                    let f = _mm256_loadu_si256($fp.add(i) as *const __m256i);
+                    let t = _mm256_loadu_si256($tp.add(i) as *const __m256i);
+                    _mm256_storeu_si256($ap.add(i) as *mut __m256i, _mm256_add_epi16(_mm256_sub_epi16(a, f), t));
+                    i += 16;
+                }
+            };
+        }
+        run!(first_ptr, f0_ptr, t0_ptr);
+        run!(second_ptr, f1_ptr, t1_ptr);
+    }
+
+    #[inline]
+    fn swap_width<const H: usize>(&self, accumulator: &mut [i16], colour: usize, piece: usize, from: usize, to: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if Self::has_avx2() {
+            let (first, second) = accumulator.split_at_mut(H);
+            let second = &mut second[..H];
+            let f0a = feature(0, colour, piece, from) * H;
+            let f0b = feature(0, colour, piece, to) * H;
+            let f1a = feature(1, colour, piece, from) * H;
+            let f1b = feature(1, colour, piece, to) * H;
+            let from0 = &self.feature_weights[f0a..f0a + H];
+            let to0 = &self.feature_weights[f0b..f0b + H];
+            let from1 = &self.feature_weights[f1a..f1a + H];
+            let to1 = &self.feature_weights[f1b..f1b + H];
+            // SAFETY: H is a multiple of 16, slices have H elements and AVX2
+            // was detected at runtime.
+            unsafe {
+                Self::swap_pair_avx2::<H>(first, from0, to0, second, from1, to1);
+            }
+            return;
+        }
+        self.swap_scalar_width::<H>(accumulator, colour, piece, from, to);
+    }
+
+    fn swap_generic(&self, accumulator: &mut [i16], colour: usize, piece: usize, from: usize, to: usize) {
+        let hidden = self.hidden();
+        for perspective in 0..2 {
+            let a = feature(perspective, colour, piece, from) * hidden;
+            let b = feature(perspective, colour, piece, to) * hidden;
+            let half = &mut accumulator[perspective * hidden..(perspective + 1) * hidden];
+            for i in 0..hidden {
+                half[i] = half[i].wrapping_sub(self.feature_weights[a + i]).wrapping_add(self.feature_weights[b + i]);
+            }
+        }
+    }
+
+    /// Moves a piece in the accumulator without touching the source square's
+    /// intermediate state: subtract its weight column and add the target's.
+    #[inline]
+    pub fn swap(&self, accumulator: &mut [i16], colour: usize, piece: usize, from: usize, to: usize) {
+        match self.hidden() {
+            64 => self.swap_width::<64>(accumulator, colour, piece, from, to),
+            128 => self.swap_width::<128>(accumulator, colour, piece, from, to),
+            256 => self.swap_width::<256>(accumulator, colour, piece, from, to),
+            512 => self.swap_width::<512>(accumulator, colour, piece, from, to),
+            _ => self.swap_generic(accumulator, colour, piece, from, to),
+        }
+    }
+
+    #[inline]
     pub fn add(&self, accumulator: &mut [i16], colour: usize, piece: usize, sq: usize) {
         match self.hidden() {
             64 => self.update_width::<64>(accumulator, colour, piece, sq, true),
