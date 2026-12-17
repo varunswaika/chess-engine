@@ -114,6 +114,24 @@ impl Table {
         (hash >> 32) as u32
     }
 
+    /// Hint the CPU to fetch the bucket for `hash` into cache.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: the index is masked into the bucket array, and
+            // _mm_prefetch does not read memory or fault.
+            let ptr = self.buckets.as_ptr().wrapping_add(self.bucket_index(hash)).cast::<i8>();
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch(ptr, _MM_HINT_T0);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     #[inline]
     pub fn probe(&mut self, hash: u64) -> Option<Entry> {
         let index = self.bucket_index(hash);

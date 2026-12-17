@@ -959,6 +959,9 @@ impl Searcher {
 
             let moved = pos.board[m.from()] as usize;
             let root_nodes_before = self.nodes;
+            if let Some(hash) = pos.child_hash(m) {
+                self.tt.prefetch(hash);
+            }
             let quiet_history = if quiet && searched > 0 && depth >= 3 && !in_check {
                 quiet_score(
                     pos,
@@ -1200,6 +1203,9 @@ impl Searcher {
             }
             let side = pos.side;
             let moved = pos.board[m.from()] as usize;
+            if let Some(hash) = pos.child_hash(m) {
+                self.tt.prefetch(hash);
+            }
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             let mut value = -self.quiesce(pos, -threshold, -threshold + 1, ply + 1);
@@ -1363,6 +1369,9 @@ impl Searcher {
             }
             let side = pos.side;
             let moved = pos.board[m.from()] as usize;
+            if let Some(hash) = pos.child_hash(m) {
+                self.tt.prefetch(hash);
+            }
             pos.make(m);
             self.played[ply] = (side * 6 + moved) * 64 + m.to();
             self.played_move[ply] = m;

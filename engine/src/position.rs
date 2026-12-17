@@ -413,6 +413,39 @@ impl Position {
         undo.captured
     }
 
+    /// The hash after playing `m`, or `None` when the move may set a new
+    /// en passant square (a double pawn push, which `make` tests separately).
+    #[inline]
+    pub fn child_hash(&self, m: Move) -> Option<u64> {
+        let kind = m.kind();
+        if kind == Move::DOUBLE_PUSH {
+            return None;
+        }
+        let (us, them) = (self.side, self.side ^ 1);
+        let (from, to) = (m.from(), m.to());
+        let piece = self.board[from] as usize;
+        let captured_sq = if kind == Move::EN_PASSANT { to ^ 8 } else { to };
+        let mut hash = self.hash;
+        if self.ep != NO_SQUARE {
+            hash ^= ep_key(self.ep);
+        }
+        if m.is_capture() {
+            hash ^= piece_key(them, self.board[captured_sq] as usize, captured_sq);
+        }
+        hash ^= piece_key(us, piece, from);
+        hash ^= piece_key(us, m.promotion().unwrap_or(piece), to);
+        if kind == Move::CASTLE_KING {
+            hash ^= piece_key(us, ROOK, to + 1) ^ piece_key(us, ROOK, to - 1);
+        } else if kind == Move::CASTLE_QUEEN {
+            hash ^= piece_key(us, ROOK, to - 2) ^ piece_key(us, ROOK, to + 1);
+        }
+        let rights = self.castling & CASTLING_MASK[from] & CASTLING_MASK[to];
+        if rights != self.castling {
+            hash ^= castling_key(self.castling) ^ castling_key(rights);
+        }
+        Some(hash ^ ZOBRIST[SIDE_KEY])
+    }
+
     /// Plays a legal move.
     pub fn make(&mut self, m: Move) {
         let (us, them) = (self.side, self.side ^ 1);
