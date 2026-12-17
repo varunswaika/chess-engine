@@ -45,7 +45,9 @@ fn assert_same_history(a: &Position, b: &Position) {
 fn assert_move_and_undo(pos: &mut Position, m: Move) {
     let before = pos.clone();
     let mover = pos.side;
+    let gives_check = pos.gives_check(m);
     pos.make(m);
+    assert_eq!(pos.in_check(), gives_check, "gives_check for {} in {}", move_to_uci(m), before.fen());
     assert_eq!(pos.hash, pos.compute_hash(), "hash after {}", move_to_uci(m));
     assert_eq!(pos.attackers_to(pos.king_square(mover), pos.occupied()) & pos.colours[pos.side], 0);
     pos.unmake(m);

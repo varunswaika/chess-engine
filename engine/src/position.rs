@@ -587,6 +587,50 @@ impl Position {
         self.checkers() != 0
     }
 
+    /// True when playing `m` leaves the opponent in check. The move is not
+    /// made, so this works for moves before make.
+    pub fn gives_check(&self, m: Move) -> bool {
+        let us = self.side;
+        let them = us ^ 1;
+        let (from, to) = (m.from(), m.to());
+        let piece = self.board[from] as usize;
+        if piece == EMPTY as usize {
+            return false;
+        }
+        let enemy_king = self.king_square(them);
+        let captured_sq = if m.kind() == Move::EN_PASSANT { to ^ 8 } else { to };
+        let mut occupied = self.occupied() ^ bit(from);
+        if m.is_capture() {
+            occupied ^= bit(captured_sq);
+        }
+        occupied |= bit(to);
+        let mut moved_mask = bit(from);
+        if m.is_castle() {
+            let (rook_from, rook_to) =
+                if m.kind() == Move::CASTLE_KING { (to + 1, to - 1) } else { (to - 2, to + 1) };
+            occupied ^= bit(rook_from) ^ bit(rook_to);
+            moved_mask |= bit(rook_from);
+            if rook_attacks(rook_to, occupied) & bit(enemy_king) != 0 {
+                return true;
+            }
+        }
+        let placed = m.promotion().unwrap_or(piece);
+        let attacks = match placed {
+            PAWN => pawn_attacks(us, to),
+            KNIGHT => knight_attacks(to),
+            BISHOP => bishop_attacks(to, occupied),
+            ROOK => rook_attacks(to, occupied),
+            QUEEN => bishop_attacks(to, occupied) | rook_attacks(to, occupied),
+            KING => king_attacks(to),
+            _ => 0,
+        };
+        if attacks & bit(enemy_king) != 0 {
+            return true;
+        }
+        // A move can also uncover a check from a piece left behind.
+        self.attackers_to(enemy_king, occupied) & self.colours[us] & !moved_mask != 0
+    }
+
     /// True when `capturer` has a legal en passant capture onto `ep`.
     fn ep_capture_legal(&self, capturer: usize, ep: usize) -> bool {
         let captured = ep ^ 8;

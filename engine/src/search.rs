@@ -56,6 +56,9 @@ const TT_RULE50_LIMIT: u16 = 96;
 /// (Stockfish uses 74 to 95 for captures).
 const QS_SEE_SLACK_PER_PHASE: i32 = 3;
 const QS_SEE_SLACK_MAX: i32 = 72;
+/// After this many non-special captures, further ones are left out of
+/// quiescence unless they recapture, promote or give check (Stockfish 19).
+const QS_MOVE_COUNT: i32 = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
@@ -1265,14 +1268,25 @@ impl Searcher {
         let delta_enabled = !in_check && pos.phase > QS_DELTA_MIN_PHASE;
         let previous_to = (ply > 0 && self.played[ply - 1] != NO_COUNTER).then(|| self.played[ply - 1] % 64);
         let mut best_move = Move::NONE;
+        let mut tried = 0;
+        let prune_quiet = delta_enabled && best > -MATE_BOUND && alpha.abs() < MATE_BOUND;
         for i in 0..list_len {
             let m = pick_next(self.moves[ply].as_mut_slice(), &mut self.scores[ply], i);
             if !in_check {
+                tried += 1;
                 // A capture that cannot raise alpha even with its victim and
                 // a promotion bonus, or that loses material by SEE, is skipped.
                 let gain = Self::capture_gain(pos, m);
                 let recapture = previous_to == Some(m.to());
                 if delta_enabled && !recapture && stand_pat + QS_DELTA_MARGIN + gain <= alpha {
+                    continue;
+                }
+                if prune_quiet
+                    && !recapture
+                    && m.promotion().is_none()
+                    && tried > QS_MOVE_COUNT
+                    && !pos.gives_check(m)
+                {
                     continue;
                 }
                 if !pos.see_at_least(m, see_threshold) {
