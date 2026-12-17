@@ -1902,21 +1902,30 @@ fn is_winning_capture_score(score: i32) -> bool {
 
 /// Selection sort step: bring the best remaining move to position `i`.
 #[inline]
+#[allow(unsafe_code)]
 fn pick_next(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
     let len = moves.len();
+    debug_assert!(len <= 256 && i < len);
     let mut best = i;
-    let mut best_score = scores[i];
-    for (offset, &score) in scores[i + 1..len].iter().enumerate() {
+    // SAFETY: `i < len <= 256`, so the remaining slices and pointers are in
+    // bounds and the move list has at least `len` entries.
+    let mut best_score = unsafe { *scores.as_ptr().add(i) };
+    let rest = unsafe { std::slice::from_raw_parts(scores.as_ptr().add(i + 1), len - i - 1) };
+    for (offset, &score) in rest.iter().enumerate() {
         if score > best_score {
             best = i + 1 + offset;
             best_score = score;
         }
     }
     if best != i {
-        moves.swap(i, best);
-        scores.swap(i, best);
+        unsafe {
+            let moves_ptr = moves.as_mut_ptr();
+            let scores_ptr = scores.as_mut_ptr();
+            std::ptr::swap(moves_ptr.add(i), moves_ptr.add(best));
+            std::ptr::swap(scores_ptr.add(i), scores_ptr.add(best));
+        }
     }
-    moves[i]
+    unsafe { *moves.as_ptr().add(i) }
 }
 
 #[cfg(test)]
