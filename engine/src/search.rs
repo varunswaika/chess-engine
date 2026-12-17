@@ -600,6 +600,27 @@ impl Searcher {
         }
     }
 
+    /// Hints the CPU to fetch the four correction-history entries used by
+    /// this node's static evaluation.
+    #[inline]
+    #[allow(unsafe_code)]
+    fn prefetch_corrections(&self, indices: CorrectionIndices) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            // SAFETY: all four indices are within their tables; prefetch is
+            // only a cache hint and does not fault.
+            unsafe {
+                _mm_prefetch(self.correction.as_ptr().add(indices.pawn).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(self.minor_correction.as_ptr().add(indices.minor).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(self.nonpawn_correction[0].as_ptr().add(indices.nonpawn[0]).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(self.nonpawn_correction[1].as_ptr().add(indices.nonpawn[1]).cast::<i8>(), _MM_HINT_T0);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = indices;
+    }
+
     #[inline]
     fn pawn_history_index(pawn_key: u64, pos: &Position, m: Move) -> usize {
         let piece_to = (pos.side * 6 + pos.board[m.from()] as usize) * 64 + m.to();
@@ -746,13 +767,14 @@ impl Searcher {
             tt_move = self.root_best;
         }
 
+        let pawn_key = Self::pawn_key(pos);
+        let correction_indices = self.correction_indices(pos, pawn_key);
+        self.prefetch_corrections(correction_indices);
         let raw_eval = match entry {
             _ if in_check => -MATE,
             Some(entry) => entry.eval as i32,
             None => evaluate(pos),
         };
-        let pawn_key = Self::pawn_key(pos);
-        let correction_indices = self.correction_indices(pos, pawn_key);
         let static_eval = if in_check { raw_eval } else { self.corrected(raw_eval, correction_indices) };
         // Is the position getting better for the side to move? If not,
         // late moves deserve less attention.
@@ -1265,6 +1287,13 @@ impl Searcher {
         let pawn_key = Self::pawn_key(pos);
 
         // In check there is no "standing pat": every evasion must be tried.
+        let correction_indices = if in_check {
+            None
+        } else {
+            let indices = self.correction_indices(pos, pawn_key);
+            self.prefetch_corrections(indices);
+            Some(indices)
+        };
         let raw_eval = if in_check {
             0
         } else {
@@ -1275,8 +1304,7 @@ impl Searcher {
         };
         let mut best = -MATE + ply as i32;
         let mut stand_pat = 0;
-        if !in_check {
-            let correction_indices = self.correction_indices(pos, pawn_key);
+        if let Some(correction_indices) = correction_indices {
             stand_pat = self.corrected(raw_eval, correction_indices);
             best = stand_pat;
             if let Some(entry) = entry {
