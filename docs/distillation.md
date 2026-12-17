@@ -230,6 +230,112 @@ printf 'uci\nsetoption name EvalFile value /var/tmp/chess-work/nets/distill/dist
 
 The engine prints `network ... installed`, `readyok`, a depth-3 line and `bestmove`.
 
+## Deeper search labels
+
+Static `eval` distillation gave +132.3 +/- 24.2 Elo in SPRT for the 2M-label residual width-64
+network, and full 81.6M static labels produced `distill-residual64-all` and
+`distill-residual128-all` (held-out static-target Brier 0.002772 and 0.002367 in training
+logs). To test whether deeper search labels add tactical signal beyond static evaluation,
+`sflabel` was benchmarked with `--method depth` and `--method nodes` on 20,000 records from
+the start of `train-2m-sf.bin`, using 2 workers, one Stockfish thread per worker and
+`nice -n 19` (machine load around 15):
+
+| Method          | Time (s) | Positions/s |
+| --------------- | -------: | ----------: |
+| static `eval`   |     1.31 |      15,264 |
+| `go depth 1`    |     2.26 |       8,856 |
+| `go depth 2`    |     2.97 |       6,739 |
+| `go depth 3`    |     4.29 |       4,664 |
+| `go depth 4`    |     6.18 |       3,237 |
+| `go nodes 100`  |     2.80 |       7,146 |
+| `go nodes 200`  |     3.69 |       5,416 |
+| `go nodes 500`  |     6.51 |       3,070 |
+| `go nodes 1000` |    10.55 |       1,895 |
+
+Quality was measured on a fixed 4,000-record validation sample: every 12th record of
+`valid-sf.bin` (`--stride 12`), labelled by each mode and compared with static `eval` and
+with the deeper `go nodes 1000` scores:
+
+| Method          | vs static corr | MAE (cp) | RMSE (cp) | vs nodes 1000 corr | MAE (cp) | RMSE (cp) |
+| --------------- | -------------: | -------: | --------: | -----------------: | -------: | --------: |
+| `go depth 1`    |         0.8888 |     77.9 |     177.3 |             0.8720 |     84.9 |     193.6 |
+| `go depth 2`    |         0.9763 |     53.0 |      81.4 |             0.9555 |     57.7 |     113.4 |
+| `go depth 3`    |         0.9747 |     50.1 |      80.0 |             0.9628 |     46.1 |     100.9 |
+| `go depth 4`    |         0.9742 |     49.1 |      78.2 |             0.9666 |     38.8 |      93.8 |
+| `go nodes 100`  |         0.9611 |     60.9 |     101.1 |             0.9441 |     62.5 |     125.4 |
+| `go nodes 200`  |         0.9743 |     52.3 |      80.8 |             0.9603 |     50.8 |     105.3 |
+| `go nodes 500`  |         0.9721 |     50.9 |      82.1 |             0.9674 |     37.4 |      92.8 |
+| `go nodes 1000` |         0.9495 |     55.6 |     114.6 |             1.0000 |      0.0 |       0.0 |
+
+`go depth 4` was chosen: it has the closest agreement with deeper `go nodes 1000` among the
+depth modes and slightly higher throughput than `go nodes 500` or `1000`. Labelling the
+2,040,972-position training slice and the 51,025-position validation slice with `go depth 4`
+at 2 workers/nice 19 took 920.74 s (2,217 positions/s) and 19.95 s (2,557 positions/s); the
+larger run was slower than the 20,000-record benchmark because of machine load.
+
+The deep labels were produced from the same position order as the static labels, so training
+and validation positions match and stay disjoint:
+
+```
+nice -n 19 engine/target/release/sflabel --stockfish "$SF" --method depth --depth 4 \
+  --workers 2 --out /var/tmp/chess-work/distill-data/valid-deep.bin \
+  --data /var/tmp/chess-work/distill-data/valid-sf.bin
+nice -n 19 engine/target/release/sflabel --stockfish "$SF" --method depth --depth 4 \
+  --workers 2 --out /var/tmp/chess-work/distill-data/train-2m-deep.bin \
+  --data /var/tmp/chess-work/distill-data/train-2m-sf.bin
+```
+
+Reading bulletformat inputs reconstructs boards without castling or en-passant rights; the
+static target is unaffected, while depth-4 search labels see the same right-less board that
+the trainer's 768-input feature set represents. The deep validation target has mean 15.1 cp,
+standard deviation 351.5 cp, range -1366 to +3000 cp (three capped mate scores) and target
+probability standard deviation 0.1852, compared with static-label mean 11.3 cp and SD 339.1
+cp.
+
+Training used the existing residual width-64 command with `--threads 2`, `nice -n 19`,
+`--target distill --lambda 0 --mode residual --alpha 1.0 --scale 400 --epochs 30 --seed 1`,
+taking 20-40 s per run including loading:
+
+```
+nice -n 19 engine/target/release/train \
+  --data /var/tmp/chess-work/distill-data/train-2m-deep.bin \
+  --valid-data /var/tmp/chess-work/distill-data/valid-deep.bin \
+  --out /var/tmp/chess-work/nets/distill/distill-residual64-deep.bin \
+  --checkpoint /var/tmp/chess-work/nets/distill/distill-residual64-deep.best.bin \
+  --target distill --lambda 0 --mode residual --alpha 1.0 --hidden 64 --scale 400 \
+  --epochs 30 --rate 0.001 --threads 2 --batch 4096 --valid 0 --schedule cosine --seed 1 \
+  --baseline /var/tmp/chess-work/nets/distill/distill-residual64-all.best.bin \
+  --baseline /var/tmp/chess-work/nets/distill/distill-residual128-all.best.bin
+```
+
+The width-128 run is the same with `--hidden 128`. The mixed run passes both
+`train-2m-sf.bin` and `train-2m-deep.bin` to `--data` (equal weight, 4,132,969 loaded
+positions) and writes `distill-residual64-deepmix.bin`. Held-out metrics below are for the
+quantised best checkpoints loaded through `--baseline` on the same capped 50,000 positions of
+each validation slice; training-log f32 losses can be slightly lower. Static and deep target
+columns are evaluated on the same positions but are different targets, so compare networks
+within a column rather than across columns.
+
+| Network                               | Static-target loss | Static corr | Deep-target loss | Deep corr |
+| ------------------------------------- | -----------------: | ----------: | ---------------: | --------: |
+| Hand-written evaluation               |           0.007616 |           - |         0.008199 |         - |
+| `distill-residual64-2m.best.bin`      |           0.003454 |      0.9308 |         0.004387 |    0.9208 |
+| `distill-residual128-2m.best.bin`     |           0.003228 |      0.9337 |         0.004187 |    0.9236 |
+| `distill-residual64-all.best.bin`     |           0.002780 |      0.9535 |         0.003781 |    0.9403 |
+| `distill-residual128-all.best.bin`    |           0.002382 |      0.9597 |         0.003404 |    0.9461 |
+| `distill-residual64-deep.best.bin`    |           0.005221 |      0.9224 |         0.006127 |    0.9169 |
+| `distill-residual128-deep.best.bin`   |           0.004934 |      0.9266 |         0.005837 |    0.9206 |
+| `distill-residual64-deepmix.best.bin` |           0.003754 |      0.9337 |         0.004676 |    0.9254 |
+
+Pure depth-4 labels generalize worse than static labels on both targets with the same 2M
+positions and 768 piece-square inputs; the best deep checkpoints come early (epochs 14 and 24) and show a much larger train-held-out gap than static runs, consistent with search tactics
+being noisy or unavailable from static piece-square features. Mixing static and deep labels
+helps over pure deep labels but remains worse than static labels alone on both targets. Based
+on held-out Brier and correlation, the deep-label candidates are not worth SPRT testing
+against `distill-residual64-all` as they stand. A deeper-label test would need substantially
+more labels, a richer input feature set, or a blended teaching signal that preserves the
+smooth static evaluation.
+
 ## Recommended full run
 
 1. Label the full 81.6M-position corpus with static `eval` at 2 workers and `nice -n 15`:
