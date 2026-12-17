@@ -74,7 +74,7 @@ fn pawn_attack_set(colour: usize, pawns: u64) -> u64 {
 
 /// Everything beyond material and piece-square tables, for one colour:
 /// calls `add(feature, count)` for each term that applies.
-#[inline]
+#[inline(always)]
 pub fn terms(pos: &Position, us: usize, add: &mut impl FnMut(usize, i32)) {
     let them = us ^ 1;
     let ours = pos.colours[us];
@@ -208,6 +208,7 @@ fn has_mating_material(pos: &Position, side: usize) -> bool {
 /// How much of the tapered score to keep, in percent. Zero for dead or
 /// safely drawn endings, three quarters for drawish material, and less as
 /// the fifty-move clock runs down. Symmetric for both colours.
+#[inline]
 pub fn scale_factor(pos: &Position) -> i32 {
     if pos.insufficient_material() {
         return 0;
@@ -332,7 +333,8 @@ fn mop_up(pos: &Position, winner: usize) -> i32 {
 }
 
 /// The hand-written evaluation, in centipawns for the side to move.
-pub fn hand_eval(pos: &Position) -> i32 {
+#[inline(always)]
+fn hand_eval_impl(pos: &Position) -> i32 {
     let (mut mg, mut eg) = (pos.mg, pos.eg);
     let mut counts = [0i32; FEATURES];
     terms(pos, WHITE, &mut |feature, count| counts[feature] += count);
@@ -357,6 +359,35 @@ pub fn hand_eval(pos: &Position) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_popcnt() -> bool {
+    static POPCNT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| is_x86_feature_detected!("popcnt"));
+    *POPCNT
+}
+
+/// Popcount is used heavily in the mobility and threat terms; x86-64 binaries
+/// default to a baseline without POPCNT, so run the scalar evaluation with
+/// hardware popcount when the CPU supports it, as Stockfish's runtime SIMD
+/// dispatch does for its NNUE code.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+#[allow(unsafe_code)]
+unsafe fn hand_eval_popcnt(pos: &Position) -> i32 {
+    hand_eval_impl(pos)
+}
+
+/// The hand-written evaluation, in centipawns for the side to move.
+#[allow(unsafe_code)]
+pub fn hand_eval(pos: &Position) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_popcnt() {
+        // SAFETY: POPCNT was detected at runtime.
+        return unsafe { hand_eval_popcnt(pos) };
+    }
+    hand_eval_impl(pos)
+}
+
 /// The evaluation in centipawns for the side to move. A network replaces
 /// the hand-written evaluation, adds a residual correction to it, or blends
 /// with it, as its file says; without one the hand-written evaluation is
@@ -373,4 +404,32 @@ pub fn evaluate(pos: &Position) -> i32 {
         return network.combine(network_score, hand_eval(pos));
     }
     hand_eval(pos)
+}
+
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::position::Position;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn popcnt_hand_eval_matches_scalar() {
+        if !has_popcnt() {
+            return;
+        }
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "4k3/1P6/8/8/8/8/8/4K3 w - - 0 1",
+        ] {
+            let pos = Position::from_fen(fen).unwrap();
+            let expected = hand_eval_impl(&pos);
+            // SAFETY: POPCNT was detected above.
+            assert_eq!(unsafe { hand_eval_popcnt(&pos) }, expected, "{fen}");
+            assert_eq!(hand_eval(&pos), expected, "{fen}");
+        }
+    }
 }
