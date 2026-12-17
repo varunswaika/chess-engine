@@ -29,15 +29,29 @@ impl MoveList {
         self.len = 0;
     }
     #[inline]
+    #[allow(unsafe_code)]
     fn push(&mut self, from: usize, to: usize, kind: u16) {
-        self.moves[self.len] = Move::new(from, to, kind);
+        debug_assert!(self.len < 256);
+        // SAFETY: legal positions have at most 218 moves, and `len` is only
+        // advanced here or reset to at most its current value by `retain`.
+        unsafe {
+            *self.moves.get_unchecked_mut(self.len) = Move::new(from, to, kind);
+        }
         self.len += 1;
     }
+    #[inline]
+    #[allow(unsafe_code)]
     pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.len]
+        debug_assert!(self.len <= 256);
+        // SAFETY: `len` never exceeds the fixed array size.
+        unsafe { std::slice::from_raw_parts(self.moves.as_ptr(), self.len) }
     }
+    #[inline]
+    #[allow(unsafe_code)]
     pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
+        debug_assert!(self.len <= 256);
+        // SAFETY: `len` never exceeds the fixed array size.
+        unsafe { std::slice::from_raw_parts_mut(self.moves.as_mut_ptr(), self.len) }
     }
     pub fn len(&self) -> usize {
         self.len
